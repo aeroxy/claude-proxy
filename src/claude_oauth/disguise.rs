@@ -373,23 +373,22 @@ fn client_billing(req: &Value) -> Option<&str> {
 /// `cc_prompt_id`: a UUID the real CLI mints per user prompt and repeats on every
 /// API call of that turn's tool loop, in the billing block and in the
 /// `x-claude-code-prompt-id` header, so the two must match. The id in a billing
-/// block the client sent itself (Claude Code over MITM) wins, since that block
-/// goes upstream as it is; then the client's own header. Anything but a
-/// hyphenated UUID is ignored. Otherwise it's derived from the session plus the
-/// last human message's position and text, so it holds across the loop (tool
-/// turns only append after it) and changes on the next prompt — even a
-/// repeated one.
+/// block the client sent itself (Claude Code over MITM) wins whatever its shape,
+/// since that block goes upstream as it is; only a value that couldn't be a
+/// header is passed over. Then the client's own header, which has to be a
+/// hyphenated UUID. Otherwise it's derived from the session plus the last human
+/// message's position and text, so it holds across the loop (tool turns only
+/// append after it) and changes on the next prompt — even a repeated one.
 pub fn prompt_id(req: &Value, session: &str, client_prompt: Option<&str>) -> String {
     let is_uuid = |p: &&str| p.len() == 36 && uuid::Uuid::parse_str(p).is_ok();
-    let from_billing = client_billing(req).and_then(|billing| {
-        billing
-            .split(';')
-            .find_map(|field| field.trim().strip_prefix("cc_prompt_id="))
-    });
-    if let Some(id) = from_billing
-        .filter(is_uuid)
-        .or(client_prompt.filter(is_uuid))
-    {
+    let from_billing = client_billing(req)
+        .and_then(|billing| {
+            billing
+                .split(';')
+                .find_map(|field| field.trim().strip_prefix("cc_prompt_id="))
+        })
+        .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_graphic()));
+    if let Some(id) = from_billing.or(client_prompt.filter(is_uuid)) {
         return id.to_string();
     }
     let (index, text) = last_human_turn(req);
@@ -850,6 +849,13 @@ mod tests {
         assert_eq!(prompt_id(&blocks, "sess", None), PROMPT);
         let string = json!({"system": billing(PROMPT)});
         assert_eq!(prompt_id(&string, "sess", None), PROMPT);
+        // Whatever id that block carries is what the body says, so the header
+        // repeats it even when it isn't a UUID...
+        let odd = json!({"system": [{"type": "text", "text": billing("not-a-uuid")}]});
+        assert_eq!(prompt_id(&odd, "sess", Some(other)), "not-a-uuid");
+        // ...unless it couldn't be a header value at all.
+        let broken = json!({"system": [{"type": "text", "text": billing("a\nb")}]});
+        assert_eq!(prompt_id(&broken, "sess", Some(other)), other);
         // A billing block without a usable id leaves the header to decide.
         let no_id = json!({"system": [{"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.333.abc; cch=abcde;"}]});
         assert_eq!(prompt_id(&no_id, "sess", Some(other)), other);
