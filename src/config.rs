@@ -235,10 +235,20 @@ fn default_agent_sdk_version() -> String {
 }
 
 /// The `anthropic-beta` list a real `claude-cli` (2.1.280) sends on a main-loop
-/// request, in its order. The CLI's fallback betas (`server-side-fallback-*`,
-/// `fallback-credit-*`) are left out on purpose: falling back to another model,
-/// or spending API credits once the subscription quota runs out, is the calling
-/// client's choice, not the proxy's. Add them here explicitly if you want them.
+/// request, in its order, plus `server-side-fallback-2026-07-01`.
+///
+/// The CLI sends that beta only together with a `fallbacks` body field, which
+/// asks the server to retry a refused request on another model. The API rejects
+/// the field without the beta (`fallbacks: Extra inputs are not permitted`), so
+/// leaving the beta out failed every request that asked for a fallback, while
+/// the beta alone falls back to nothing. Fallback stays the calling client's
+/// choice, made with that field.
+///
+/// `fallback-credit-*` stays out: that beta authorizes spending API credits once
+/// the subscription quota runs out, and nothing in the body asks for it, so
+/// sending it would make that choice for the client. Add it here explicitly if
+/// you want it.
+///
 /// The CLI picks several of these per model; `context-1m-2025-08-07` matters
 /// most, since without it a 1M-window model is capped at 200K.
 fn default_betas() -> Vec<String> {
@@ -259,6 +269,7 @@ fn default_betas() -> Vec<String> {
         "effort-2025-11-24",
         "thinking-binding-controls-2026-08-01",
         "thinking-display-updates-2026-08-18",
+        "server-side-fallback-2026-07-01",
         "extended-cache-ttl-2025-04-11",
         "cache-diagnosis-2026-04-07",
     ]

@@ -771,8 +771,11 @@ mod tests {
     fn default_betas_track_the_cli_and_keep_the_1m_window() {
         let header = beta_header(&cfg());
         assert!(header.contains("thinking-display-updates-2026-08-18"));
-        // Fallback is the client's call, not the proxy's.
-        assert!(!header.contains("fallback"));
+        // A client asks for a fallback with the `fallbacks` body field, which the
+        // API rejects without this beta ("fallbacks: Extra inputs are not
+        // permitted"). The beta alone falls back to nothing, so the choice stays
+        // with the client.
+        assert!(header.contains("server-side-fallback-2026-07-01"));
         // The CLI adds it per model, but dropping it caps a 1M-window model at
         // 200K, so it stays for all.
         assert!(header.contains("context-1m-2025-08-07"));

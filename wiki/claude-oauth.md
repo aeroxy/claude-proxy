@@ -245,12 +245,18 @@ betas` is sent; dropped client values are named in a warning. This is also what 
 real CLI does.
 
 The default is the list 2.1.280 sends on a main-loop request, in its order,
-**minus the fallback betas** (`server-side-fallback-*`, `fallback-credit-*`):
-falling back to another model, or spending API credits once the subscription
-quota is exhausted, is the calling client's choice, not the proxy's. Add them
-back explicitly if you want them. The CLI chooses several betas per model while
-we send one list for every model; `context-1m-2025-08-07` is the one that
-matters most, since without it a 1M-window model is capped at 200K.
+**plus `server-side-fallback-2026-07-01`**. The CLI sends that beta only together
+with a `fallbacks` body field, which asks the server to retry a refused request on
+another model, and the API rejects the field without the beta:
+`fallbacks: Extra inputs are not permitted`. Leaving it out failed every request
+that asked for a fallback, while the beta alone falls back to nothing, so
+fallback stays the calling client's choice, made with that field.
+`fallback-credit-*` stays out: it authorizes spending API credits once the
+subscription quota is exhausted, with nothing in the body asking for it, so
+sending it would make that choice for the client. Add it explicitly if you want
+it. The CLI chooses several betas per model while we send one list for every
+model; `context-1m-2025-08-07` is the one that matters most, since without it a
+1M-window model is capped at 200K.
 
 **`count_tokens` has a strict schema.** It rejects anything outside
 `model` / `messages` / `system` / `tools` / `tool_choice` / `thinking` /

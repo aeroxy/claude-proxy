@@ -99,9 +99,10 @@ write_back = true
 
 # The `anthropic-beta` header, sent verbatim on every request. NOT unioned with
 # the client's — Anthropic 400s on values it doesn't recognize. If a client needs
-# a beta, add it here. The CLI's fallback betas (`server-side-fallback-*`,
-# `fallback-credit-*`) are deliberately absent: falling back to another model or
-# spending API credits once the subscription quota is gone is the client's call.
+# a beta, add it here. The default carries `server-side-fallback-2026-07-01`,
+# without which a client's `fallbacks` field is rejected; the beta alone falls
+# back to nothing. `fallback-credit-*` is deliberately absent: it lets the API
+# spend credits once the subscription quota is gone, which is the client's call.
 # betas = ["oauth-2025-04-20", "claude-code-20250219", ...]
 
 # Model aliases, applied after the prefix is stripped.
