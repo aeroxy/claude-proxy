@@ -332,16 +332,37 @@ fn turn_position(req: &Value) -> (usize, usize) {
     (prompts, users.len().max(1))
 }
 
+/// The billing block the client sent itself, if any: a `system` whose first block
+/// (or whole string) is one, which [`normalize_system`] keeps as it is.
+fn client_billing(req: &Value) -> Option<&str> {
+    let first = match req.get("system")? {
+        Value::String(s) => s.as_str(),
+        Value::Array(blocks) => block_text(blocks.first()?),
+        _ => return None,
+    };
+    first.starts_with(BILLING_PREFIX).then_some(first)
+}
+
 /// `cc_prompt_id`: a UUID the real CLI mints per user prompt and repeats on every
 /// API call of that turn's tool loop, in the billing block and in the
-/// `x-claude-code-prompt-id` header. A client that sent its own (Claude Code over
-/// MITM, whose billing block carries the same id) keeps it, so the header can't
-/// disagree with that block; anything but a hyphenated UUID is ignored. Otherwise
-/// it's derived from the session plus the last human message's position and
-/// text, so it holds across the loop (tool turns only append after it) and
-/// changes on the next prompt — even a repeated one.
+/// `x-claude-code-prompt-id` header, so the two must match. The id in a billing
+/// block the client sent itself (Claude Code over MITM) wins, since that block
+/// goes upstream as it is; then the client's own header. Anything but a
+/// hyphenated UUID is ignored. Otherwise it's derived from the session plus the
+/// last human message's position and text, so it holds across the loop (tool
+/// turns only append after it) and changes on the next prompt — even a
+/// repeated one.
 pub fn prompt_id(req: &Value, session: &str, client_prompt: Option<&str>) -> String {
-    if let Some(id) = client_prompt.filter(|p| p.len() == 36 && uuid::Uuid::parse_str(p).is_ok()) {
+    let is_uuid = |p: &&str| p.len() == 36 && uuid::Uuid::parse_str(p).is_ok();
+    let from_billing = client_billing(req).and_then(|billing| {
+        billing
+            .split(';')
+            .find_map(|field| field.trim().strip_prefix("cc_prompt_id="))
+    });
+    if let Some(id) = from_billing
+        .filter(is_uuid)
+        .or(client_prompt.filter(is_uuid))
+    {
         return id.to_string();
     }
     let (index, text) = last_human_turn(req);
@@ -779,7 +800,35 @@ mod tests {
         assert_eq!(prompt_id(&req, "sess", Some("not-a-uuid")), derived);
         assert_eq!(prompt_id(&req, "sess", Some("")), derived);
         // A UUID in another notation isn't what the CLI sends either.
-        assert_eq!(prompt_id(&req, "sess", Some(&PROMPT.replace('-', ""))), derived);
+        assert_eq!(
+            prompt_id(&req, "sess", Some(&PROMPT.replace('-', ""))),
+            derived
+        );
+    }
+
+    #[test]
+    fn a_billing_block_the_client_sent_decides_the_prompt_id() {
+        // `normalize_system` keeps that block as it is, so its `cc_prompt_id` is
+        // the one the body carries, and the header has to repeat it.
+        let other = "5b1e4c6f-0c55-4b7a-9d31-2f0e8a6b7c10";
+        let billing = |id: &str| {
+            format!("x-anthropic-billing-header: cc_version=2.1.333.abc; cch=abcde; cc_prompt_id={id}; cc_turn_origin=human;")
+        };
+        let blocks = json!({"system": [{"type": "text", "text": billing(PROMPT)}]});
+        assert_eq!(prompt_id(&blocks, "sess", Some(other)), PROMPT);
+        assert_eq!(prompt_id(&blocks, "sess", None), PROMPT);
+        let string = json!({"system": billing(PROMPT)});
+        assert_eq!(prompt_id(&string, "sess", None), PROMPT);
+        // A billing block without a usable id leaves the header to decide.
+        let no_id = json!({"system": [{"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.333.abc; cch=abcde;"}]});
+        assert_eq!(prompt_id(&no_id, "sess", Some(other)), other);
+        // Only the block at index 0 is the client's billing block, as in
+        // `normalize_system`; one further down gets ours in front of it.
+        let buried = json!({"system": [
+            {"type": "text", "text": "harness"},
+            {"type": "text", "text": billing(PROMPT)},
+        ]});
+        assert_eq!(prompt_id(&buried, "sess", Some(other)), other);
     }
 
     #[test]

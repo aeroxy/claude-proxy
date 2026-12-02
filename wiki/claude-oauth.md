@@ -191,9 +191,10 @@ is the design rule — see [src/claude_oauth/disguise.rs](../src/claude_oauth/di
   `x-stainless-*` set, `x-claude-code-session-id`, `x-client-request-id`,
   `?beta=true`, and `accept: application/json` even for a stream (the SDK's
   fixed default; the API streams on the body's `stream`).
-- `x-claude-code-prompt-id` — the billing block's `cc_prompt_id` again. A client
-  that sent its own (Claude Code over MITM, whose billing block carries the same
-  id) keeps it, so the two can't disagree.
+- `x-claude-code-prompt-id` — the billing block's `cc_prompt_id` again, so the
+  two must match. When the client sent its own billing block (Claude Code over
+  MITM), that block goes upstream as it is, so its id wins; then the client's
+  own header; then the derived one.
 - `x-claude-code-request-class: main` and `x-claude-1p-request-class: main` —
   the CLI's request-class hints against api.anthropic.com. Their sibling
   `x-claude-code-prev-tool-durations` (`Bash=102`) is **not** sent: it carries the
