@@ -80,7 +80,7 @@ serve_unprefixed = true
 # major.minor.patch for the `claude-cli/<v>` user-agent and `cc_version` in the
 # injected billing system block (its three-hex suffix is computed per
 # conversation).
-cli_version = "2.1.280"
+cli_version = "2.1.333"
 
 # `cc_entrypoint` in the billing block. "cli" pairs with the plain identity
 # prompt and the bare user-agent; anything else (e.g. "claude-vscode") pairs
@@ -89,7 +89,7 @@ cli_version = "2.1.280"
 entrypoint = "cli"
 
 # The `agent-sdk/<v>` user-agent suffix. Only sent when entrypoint != "cli".
-agent_sdk_version = "0.3.280"
+agent_sdk_version = "0.3.333"
 
 # Merge refreshed tokens back into the Keychain item (on Linux, the credentials
 # file). On by default: Anthropic rotates the refresh token, so keeping ours

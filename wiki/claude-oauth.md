@@ -153,12 +153,14 @@ is the design rule — see [src/claude_oauth/disguise.rs](../src/claude_oauth/di
 ### 2. Cosmetic — always injected, zero effect on generation
 
 - **`system[0]`: the billing block.**
-  `x-anthropic-billing-header: cc_version=<cli_version>.<fp>; cc_entrypoint=<entrypoint>; cch=<hash>; cc_prev_req=<request-id>; cc_prompt_id=<uuid>; cc_turn_origin=human;`
+  `x-anthropic-billing-header: cc_version=<cli_version>.<fp>; cc_entrypoint=<entrypoint>; cch=<hash>; cc_prev_req=<request-id>; cc_prompt_id=<uuid>; cc_turn_origin=human; cc_prompt_index=<n>; cc_turn_index=<n>;`
   — an HTTP-header-shaped string the CLI carries *in the prompt*, not in a header
-  (it appears nowhere in the captured header list). `cch` looks like a cache
-  diagnostic (`cache-diagnosis-2026-04-07` is in the CLI's beta list), so it's
-  derived from a hash of the client's own system text rather than pinned to a
-  captured constant. `cc_prev_req` is the upstream `request-id` of the session's
+  (it appears nowhere in the captured header list). `cch` is a stand-in: the CLI
+  writes `cch=00000` and replaces it as the request goes out, escaping every
+  other `cch=` in the body so only this one is hit, with a value we can't
+  reproduce (no standard hash of the serialized body matches it). Ours is a hash
+  of the client's own system text, so it at least tracks the prompt; the API has
+  accepted it so far. `cc_prev_req` is the upstream `request-id` of the session's
   previous `/v1/messages` call, remembered in memory per session id; on a fresh
   session (or process) there is none and the field is **omitted**, not faked —
   the same rule as `account_uuid` below. `cc_prompt_id` is what the CLI mints
@@ -167,11 +169,18 @@ is the design rule — see [src/claude_oauth/disguise.rs](../src/claude_oauth/di
   `tool_result` block: stable across the loop, new on the next prompt.
   `<fp>` is not a build suffix: the CLI computes it per conversation as the first
   three hex chars of SHA-256 over the salt `59cf53e54c78`, the UTF-16 units at
-  indices 4, 7 and 20 of the first user message's text (its string content or
-  first `text` block, `0` past the end) and the version. We compute it the same
-  way, because a pinned captured suffix would be wrong for every other conversation.
+  indices 4, 7 and 20 of the first user message's text (its string content, or
+  its first `text` block that isn't a `<system-reminder>`, `0` past the end) and
+  the version. Claude Code puts its reminders in front of the typed prompt in
+  that message, and the CLI fingerprints the prompt. We compute it the same way,
+  because a pinned captured suffix would be wrong for every other conversation.
   `cc_turn_origin` is always `human`. The CLI also has `scheduled`, `peer`,
   `system` and others, but every caller of this surface is a typed prompt.
+  `cc_turn_index` counts the user turns (a typed prompt or a round of tool
+  results) from 1, and `cc_prompt_index` the typed prompts among them, using the
+  same test as `cc_prompt_id`. The CLI drops both after compacting a
+  conversation, which a transcript doesn't show, so here a compacted
+  conversation counts from its new start.
 - **Neither injected block carries `cache_control`** — a real CLI puts its
   breakpoints on later blocks, and spending one here would take it from the
   client's budget of four.
@@ -182,11 +191,16 @@ is the design rule — see [src/claude_oauth/disguise.rs](../src/claude_oauth/di
   `x-stainless-*` set, `x-claude-code-session-id`, `x-client-request-id`,
   `?beta=true`, and `accept: application/json` even for a stream (the SDK's
   fixed default; the API streams on the body's `stream`).
-- `x-claude-code-request-class: main` — one of the CLI's gateway hint headers,
-  on by default against api.anthropic.com since 2.1.273. Its sibling
+- `x-claude-code-prompt-id` — the billing block's `cc_prompt_id` again. A client
+  that sent its own (Claude Code over MITM, whose billing block carries the same
+  id) keeps it, so the two can't disagree.
+- `x-claude-code-request-class: main` and `x-claude-1p-request-class: main` —
+  the CLI's request-class hints against api.anthropic.com. Their sibling
   `x-claude-code-prev-tool-durations` (`Bash=102`) is **not** sent: it carries the
-  real run times of the previous turn's tools, which we'd have to invent.
-  `traceparent` isn't sent either — the CLI adds it only with
+  real run times of the previous turn's tools, which we'd have to invent. Nor are
+  `x-claude-code-sandy-plover` (the tools used so far, chosen by rules internal to
+  the CLI) and `anthropic-dispatch-id` (sent only when an account-level
+  experiment is on). `traceparent` isn't sent either — the CLI adds it only with
   `CLAUDE_CODE_ENHANCED_TELEMETRY_BETA` set.
 - `metadata.user_id` — a JSON *string* holding `device_id` / `account_uuid` /
   `session_id`, matching the CLI. `account_uuid` is **omitted when unknown**
@@ -196,7 +210,10 @@ is the design rule — see [src/claude_oauth/disguise.rs](../src/claude_oauth/di
   first few after startup, since a still-valid stored token needs no refresh —
   omit the field and look slightly different from later ones. Nothing depends on
   it; it isn't believed to be enforced.
-- `diagnostics: {"previous_message_id": null}`.
+- `diagnostics: {"previous_message_id": null}`. That is what the CLI sends on a
+  conversation's first request; after that it sends the previous response's
+  message id, which we would have to read out of every response, streams
+  included, so ours stays `null`.
 
 Headers are an **allowlist**, not a denylist: exactly the set above is sent, so a
 calling SDK can't leak its own fingerprint (`x-stainless-lang: python` from a
@@ -235,6 +252,12 @@ matches the prefix `You are Claude Code, Anthropic's official CLI for Claude`, s
 both variants are recognized. An empty-string `system` never becomes an empty
 text block (the API rejects those).
 
+A thread continuation (`thread: {"type": "continue", …}`) gets the billing block
+but **no identity block**. Claude Code 2.1.333 opens a server-side thread on a
+conversation's first request (`thread: {"type": "create"}`) and from then on sends
+only the newest turn with a `continue`; the thread keeps the system prompt it was
+created with, and the CLI's own continuations carry only the billing block.
+
 ## Two behaviors worth knowing
 
 **`anthropic-beta` is a fixed list, not a union.** Anthropic 400s on any beta it
@@ -244,8 +267,11 @@ there's no way to tell a valid unknown beta from a typo. Only `[claude_oauth]
 betas` is sent; dropped client values are named in a warning. This is also what a
 real CLI does.
 
-The default is the list 2.1.280 sends on a main-loop request, in its order,
-**plus `server-side-fallback-2026-07-01`**. The CLI sends that beta only together
+The default is the list 2.1.333 sends on a main-loop request, in its order (the
+same on a thread's first request and on its continuations), **plus
+`server-side-fallback-2026-07-01`**. `message-threads-2026-08-12` is what makes
+the CLI's `thread` field legal, so without it every 2.1.333 request through this
+surface would fail. The CLI sends the fallback beta only together
 with a `fallbacks` body field, which asks the server to retry a refused request on
 another model, and the API rejects the field without the beta:
 `fallbacks: Extra inputs are not permitted`. Leaving it out failed every request
@@ -274,9 +300,9 @@ complete config. Absent = surface disabled.
 [claude_oauth]
 prefix           = "claude-oauth"  # explicit routing prefix; the only MITM gate
 serve_unprefixed = true            # serve plain model names on the origin branch
-cli_version      = "2.1.280"       # the user-agent, and cc_version (suffix computed per conversation)
+cli_version      = "2.1.333"       # the user-agent, and cc_version (suffix computed per conversation)
 entrypoint       = "cli"           # cc_entrypoint; pairs with the identity variant + UA suffix
-agent_sdk_version = "0.3.280"      # `agent-sdk/<v>` in the user-agent, non-cli entrypoints only
+agent_sdk_version = "0.3.333"      # `agent-sdk/<v>` in the user-agent, non-cli entrypoints only
 write_back       = true            # merge refreshed tokens back into the Keychain
 betas            = [ … ]           # fixed anthropic-beta list
 

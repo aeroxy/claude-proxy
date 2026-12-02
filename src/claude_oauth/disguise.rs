@@ -103,7 +103,9 @@ fn short_version(version: &str) -> String {
 }
 
 /// The first user message's text as the CLI reads it for the fingerprint: string
-/// content, or the first `text` block.
+/// content, or the first `text` block that isn't a `<system-reminder>`. Claude
+/// Code puts its reminders in front of the typed prompt in that message, and the
+/// CLI fingerprints the prompt.
 fn opening_text(req: &Value) -> &str {
     let first = req
         .get("messages")
@@ -113,8 +115,9 @@ fn opening_text(req: &Value) -> &str {
         Some(Value::String(s)) => s,
         Some(Value::Array(blocks)) => blocks
             .iter()
-            .find(|b| b.get("type").and_then(|t| t.as_str()) == Some("text"))
+            .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("text"))
             .map(block_text)
+            .find(|t| !t.trim_start().starts_with("<system-reminder>"))
             .unwrap_or(""),
         _ => "",
     }
@@ -138,16 +141,21 @@ fn version_fingerprint(req: &Value, version: &str) -> String {
 /// billing block, identity block, then the client's own blocks untouched.
 ///
 /// The billing block is
-/// `x-anthropic-billing-header: cc_version=…; cc_entrypoint=…; cch=…; cc_prev_req=…; cc_prompt_id=…; cc_turn_origin=human;`
+/// `x-anthropic-billing-header: cc_version=…; cc_entrypoint=…; cch=…; cc_prev_req=…; cc_prompt_id=…; cc_turn_origin=human; cc_prompt_index=…; cc_turn_index=…;`
 /// — `cc_version` is `major.minor.patch` plus [`version_fingerprint`];
 /// `cc_prev_req` is the upstream `request-id` of this session's previous call
 /// and is **omitted when there is none** (a fresh session) rather than faked;
 /// `cc_prompt_id` is [`prompt_id`]; `cc_turn_origin` is always `human`, the
-/// origin of a typed prompt, since every caller here is one.
+/// origin of a typed prompt, since every caller here is one; the two indices are
+/// [`turn_position`].
 ///
 /// Both injected blocks deliberately omit `cache_control`: a real CLI puts its
 /// breakpoints on later blocks, and spending one here would take it from the
 /// client's budget of four.
+///
+/// A `thread` continuation gets no identity block: the thread already holds the
+/// system prompt it was created with, and the CLI's own continuations carry only
+/// the billing block.
 ///
 /// Idempotent — a client that already sent either block (Claude Code itself,
 /// arriving over the MITM path) keeps its own, which is more accurate than ours.
@@ -174,8 +182,10 @@ pub fn normalize_system(
         Some(_) => vec![],
     };
 
-    // Hash the client's own system text, before injection: this is a cache
-    // diagnostic in the real CLI, so it should track the prompt it describes.
+    // A stand-in. The CLI writes `cch=00000` and replaces it as the request goes
+    // out (escaping every other `cch=` in the body so only this one is hit),
+    // with a value we can't reproduce. A hash of the client's own system text,
+    // before injection, at least tracks the prompt; the API has accepted it.
     let joined: String = blocks
         .iter()
         .map(block_text)
@@ -190,8 +200,13 @@ pub fn normalize_system(
     let has_billing = blocks
         .first()
         .is_some_and(|b| block_text(b).starts_with(BILLING_PREFIX));
+    let continues_thread = req
+        .get("thread")
+        .and_then(|t| t.get("type"))
+        .and_then(|t| t.as_str())
+        == Some("continue");
 
-    if !has_identity {
+    if !has_identity && !continues_thread {
         // Slot the identity *after* a billing block the client already sent —
         // inserting at 0 unconditionally would demote theirs out of position 0,
         // which is the one thing the billing block's placement requires.
@@ -209,6 +224,10 @@ pub fn normalize_system(
             billing.push_str(&format!(" cc_prev_req={prev};"));
         }
         billing.push_str(&format!(" cc_prompt_id={prompt_id}; cc_turn_origin=human;"));
+        let (prompt_index, turn_index) = turn_position(req);
+        billing.push_str(&format!(
+            " cc_prompt_index={prompt_index}; cc_turn_index={turn_index};"
+        ));
         blocks.insert(0, json!({"type": "text", "text": billing}));
     }
 
@@ -244,12 +263,29 @@ pub fn session_id(req: &Value, client_session: Option<&str>) -> String {
     }
 }
 
-/// The last user message the *human* typed — the last `user` message with no
-/// `tool_result` block — as its position in `messages` plus its text. Tool-loop
+fn is_user(message: &Value) -> bool {
+    message.get("role").and_then(|r| r.as_str()) == Some("user")
+}
+
+/// Whether a `user` message is a prompt someone typed rather than a tool-loop
+/// turn: string content, or blocks with no `tool_result` among them. Tool-loop
 /// turns carry tool results (plus, in Claude Code, system-reminder text beside
-/// them), so skipping those is what makes the value stable across one turn's
-/// tool calls. The position is what tells two identical prompts apart: "hi"
-/// sent twice in one session is two prompts, and only the index knows it.
+/// them).
+fn is_typed_prompt(message: &Value) -> bool {
+    match message.get("content") {
+        Some(Value::String(_)) => true,
+        Some(Value::Array(blocks)) => !blocks
+            .iter()
+            .any(|b| b.get("type").and_then(|t| t.as_str()) == Some("tool_result")),
+        _ => false,
+    }
+}
+
+/// The last user message the *human* typed ([`is_typed_prompt`]) as its position
+/// in `messages` plus its text. Skipping tool-loop turns is what makes the value
+/// stable across one turn's tool calls. The position is what tells two identical
+/// prompts apart: "hi" sent twice in one session is two prompts, and only the
+/// index knows it.
 fn last_human_turn(req: &Value) -> (usize, String) {
     let Some(messages) = req.get("messages").and_then(|m| m.as_array()) else {
         return (0, String::new());
@@ -258,28 +294,56 @@ fn last_human_turn(req: &Value) -> (usize, String) {
         .iter()
         .enumerate()
         .rev()
-        .filter(|(_, m)| m.get("role").and_then(|r| r.as_str()) == Some("user"))
-        .find_map(|(i, m)| match m.get("content") {
-            Some(Value::String(s)) => Some((i, s.clone())),
-            Some(Value::Array(blocks)) => {
-                let is_tool_result =
-                    |b: &Value| b.get("type").and_then(|t| t.as_str()) == Some("tool_result");
-                if blocks.iter().any(is_tool_result) {
-                    None
-                } else {
-                    Some((i, blocks.iter().map(block_text).collect::<Vec<_>>().join("\u{1f}")))
-                }
-            }
-            _ => None,
+        .find(|(_, m)| is_user(m) && is_typed_prompt(m))
+        .map(|(i, m)| {
+            let text = match m.get("content") {
+                Some(Value::Array(blocks)) => blocks
+                    .iter()
+                    .map(block_text)
+                    .collect::<Vec<_>>()
+                    .join("\u{1f}"),
+                content => content
+                    .and_then(|c| c.as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+            };
+            (i, text)
         })
         .unwrap_or_default()
 }
 
+/// `cc_prompt_index` and `cc_turn_index`: where this call sits in the
+/// conversation. The CLI counts both from 1, moving the turn index on every user
+/// turn (a typed prompt or a round of tool results) and the prompt index only on
+/// a typed prompt. From a transcript that's the user messages, and those of them
+/// that are typed prompts, the same test [`prompt_id`] keys on, so the prompt
+/// index moves exactly when the prompt id does. The CLI drops both fields after
+/// compacting a conversation, which a transcript doesn't show, so here a
+/// compacted conversation just counts from its new start.
+fn turn_position(req: &Value) -> (usize, usize) {
+    let users: Vec<&Value> = req
+        .get("messages")
+        .and_then(|m| m.as_array())
+        .into_iter()
+        .flatten()
+        .filter(|m| is_user(m))
+        .collect();
+    let prompts = users.iter().filter(|m| is_typed_prompt(m)).count();
+    (prompts, users.len().max(1))
+}
+
 /// `cc_prompt_id`: a UUID the real CLI mints per user prompt and repeats on every
-/// API call of that turn's tool loop. Derived from the session plus the last
-/// human message's position and text, so it holds across the loop (tool turns
-/// only append after it) and changes on the next prompt — even a repeated one.
-pub fn prompt_id(req: &Value, session: &str) -> String {
+/// API call of that turn's tool loop, in the billing block and in the
+/// `x-claude-code-prompt-id` header. A client that sent its own (Claude Code over
+/// MITM, whose billing block carries the same id) keeps it, so the header can't
+/// disagree with that block; anything but a hyphenated UUID is ignored. Otherwise
+/// it's derived from the session plus the last human message's position and
+/// text, so it holds across the loop (tool turns only append after it) and
+/// changes on the next prompt — even a repeated one.
+pub fn prompt_id(req: &Value, session: &str, client_prompt: Option<&str>) -> String {
+    if let Some(id) = client_prompt.filter(|p| p.len() == 36 && uuid::Uuid::parse_str(p).is_ok()) {
+        return id.to_string();
+    }
     let (index, text) = last_human_turn(req);
     stable_uuid(&format!("claude-proxy-prompt:{session}:{index}:{text}"))
 }
@@ -411,10 +475,10 @@ pub const STAINLESS_HEADERS: &[(&str, &str)] = &[
     ("x-stainless-arch", "arm64"),
     ("x-stainless-lang", "js"),
     ("x-stainless-os", "MacOS"),
-    ("x-stainless-package-version", "0.112.1"),
+    ("x-stainless-package-version", "0.128.0"),
     ("x-stainless-retry-count", "0"),
     ("x-stainless-runtime", "node"),
-    ("x-stainless-runtime-version", "v26.3.0"),
+    ("x-stainless-runtime-version", "v26.12.1"),
     ("x-stainless-timeout", "600"),
 ];
 
@@ -558,12 +622,13 @@ mod tests {
     }
 
     #[test]
-    fn billing_block_ends_with_prev_req_prompt_id_then_turn_origin_in_the_cli_layout() {
+    fn billing_block_ends_with_prev_req_prompt_id_origin_then_position_in_the_cli_layout() {
         let mut req = json!({"system": "hi"});
         normalize_system(&mut req, &cfg(), PROMPT, Some("req_011CedER1kNBruBQPL5MuyAv"));
         let billing = texts(&req)[0].clone();
         assert!(billing.ends_with(&format!(
-            "; cc_prev_req=req_011CedER1kNBruBQPL5MuyAv; cc_prompt_id={PROMPT}; cc_turn_origin=human;"
+            "; cc_prev_req=req_011CedER1kNBruBQPL5MuyAv; cc_prompt_id={PROMPT}; \
+             cc_turn_origin=human; cc_prompt_index=0; cc_turn_index=1;"
         )));
         // Every field is `key=value;` separated by single spaces, like the CLI's.
         assert!(!billing.contains(";;") && !billing.contains("  "));
@@ -575,7 +640,99 @@ mod tests {
         normalize_system(&mut req, &cfg(), PROMPT, None);
         let billing = texts(&req)[0].clone();
         assert!(!billing.contains("cc_prev_req"));
-        assert!(billing.ends_with(&format!("; cc_prompt_id={PROMPT}; cc_turn_origin=human;")));
+        assert!(billing.ends_with(&format!(
+            "; cc_prompt_id={PROMPT}; cc_turn_origin=human; cc_prompt_index=0; cc_turn_index=1;"
+        )));
+    }
+
+    #[test]
+    fn billing_block_counts_prompts_and_turns_like_the_cli() {
+        let position = |mut req: Value| {
+            normalize_system(&mut req, &cfg(), PROMPT, None);
+            let billing = texts(&req)[0].clone();
+            billing
+                .split("cc_turn_origin=human; ")
+                .nth(1)
+                .unwrap()
+                .to_string()
+        };
+        let tool_round = vec![
+            json!({"role": "user", "content": "do X"}),
+            json!({"role": "assistant", "content": [{"type": "tool_use", "id": "t", "name": "f", "input": {}}]}),
+            json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": "ok"}]}),
+        ];
+        // A fresh conversation is the CLI's first prompt and first turn.
+        assert_eq!(
+            position(json!({"messages": [{"role": "user", "content": "do X"}]})),
+            "cc_prompt_index=1; cc_turn_index=1;"
+        );
+        // A tool round is a new turn of the same prompt...
+        assert_eq!(
+            position(json!({"messages": tool_round})),
+            "cc_prompt_index=1; cc_turn_index=2;"
+        );
+        // ...and the next typed prompt starts a new one. A mid-conversation
+        // `system` message is neither.
+        let mut next = tool_round.clone();
+        next.push(json!({"role": "assistant", "content": "done"}));
+        next.push(json!({"role": "system", "content": [{"type": "text", "text": "note"}]}));
+        next.push(json!({"role": "user", "content": "now Y"}));
+        assert_eq!(
+            position(json!({"messages": next})),
+            "cc_prompt_index=2; cc_turn_index=3;"
+        );
+    }
+
+    /// Claude Code puts its `<system-reminder>` blocks in front of the typed
+    /// prompt in the first user message, and the CLI fingerprints the prompt:
+    /// on a captured 2.1.333 request, only the prompt's block reproduces the
+    /// `cc_version` suffix the CLI sent.
+    #[test]
+    fn version_fingerprint_skips_the_reminders_claude_code_prepends() {
+        let prompt = "Fix the failing test in src/main.rs please";
+        let with_reminders = json!({"messages": [{"role": "user", "content": [
+            {"type": "text", "text": "<system-reminder>\nCodebase instructions\n</system-reminder>"},
+            {"type": "text", "text": "<system-reminder>\nmore context\n</system-reminder>"},
+            {"type": "text", "text": prompt},
+        ]}]});
+        // Same suffix as the bare prompt in `version_fingerprint_matches_the_cli`.
+        assert_eq!(version_fingerprint(&with_reminders, "2.1.280"), "c78");
+    }
+
+    #[test]
+    fn thread_continuation_gets_billing_but_no_identity() {
+        // The thread already holds the system prompt it was created with, and
+        // the CLI's own continuations carry only the billing block.
+        let thread = json!({"type": "continue", "previous_message_id": "msg_01"});
+        let mut bare = json!({"thread": thread, "messages": [{"role": "user", "content": "next"}]});
+        normalize_system(&mut bare, &cfg(), PROMPT, None);
+        let t = texts(&bare);
+        assert_eq!(t.len(), 1);
+        assert!(t[0].starts_with(BILLING_PREFIX));
+
+        let client_billing =
+            "x-anthropic-billing-header: cc_version=9.9.9; cc_entrypoint=cli; cch=abcde;";
+        let mut cli =
+            json!({"thread": thread, "system": [{"type": "text", "text": client_billing}]});
+        let before = cli.clone();
+        normalize_system(&mut cli, &cfg(), PROMPT, None);
+        assert_eq!(cli, before);
+
+        // Creating a thread is an ordinary first request.
+        let mut create = json!({"thread": {"type": "create"}, "system": "hi"});
+        normalize_system(&mut create, &cfg(), PROMPT, None);
+        assert_eq!(texts(&create)[1], IDENTITY_CLI);
+    }
+
+    #[test]
+    fn default_versions_reproduce_the_cli_user_agent() {
+        assert_eq!(user_agent(&cfg()), "claude-cli/2.1.333 (external, cli)");
+        let mut c = cfg();
+        c.entrypoint = "claude-vscode".into();
+        assert_eq!(
+            user_agent(&c),
+            "claude-cli/2.1.333 (external, claude-vscode, agent-sdk/0.3.333)"
+        );
     }
 
     #[test]
@@ -601,11 +758,28 @@ mod tests {
             {"role": "user", "content": "do X"},
         ]});
         let s = "sess";
-        assert_eq!(prompt_id(&turn1, s), prompt_id(&turn1_tool, s));
-        assert_ne!(prompt_id(&turn1, s), prompt_id(&turn2, s));
-        assert_ne!(prompt_id(&turn1, s), prompt_id(&turn2_repeat, s));
-        assert_ne!(prompt_id(&turn1, s), prompt_id(&turn1, "other-session"));
-        assert!(uuid::Uuid::parse_str(&prompt_id(&turn1, s)).is_ok());
+        assert_eq!(prompt_id(&turn1, s, None), prompt_id(&turn1_tool, s, None));
+        assert_ne!(prompt_id(&turn1, s, None), prompt_id(&turn2, s, None));
+        assert_ne!(
+            prompt_id(&turn1, s, None),
+            prompt_id(&turn2_repeat, s, None)
+        );
+        assert_ne!(
+            prompt_id(&turn1, s, None),
+            prompt_id(&turn1, "other-session", None)
+        );
+        assert!(uuid::Uuid::parse_str(&prompt_id(&turn1, s, None)).is_ok());
+    }
+
+    #[test]
+    fn a_client_prompt_id_wins_only_when_it_is_a_uuid() {
+        let req = json!({"messages": [{"role": "user", "content": "do X"}]});
+        let derived = prompt_id(&req, "sess", None);
+        assert_eq!(prompt_id(&req, "sess", Some(PROMPT)), PROMPT);
+        assert_eq!(prompt_id(&req, "sess", Some("not-a-uuid")), derived);
+        assert_eq!(prompt_id(&req, "sess", Some("")), derived);
+        // A UUID in another notation isn't what the CLI sends either.
+        assert_eq!(prompt_id(&req, "sess", Some(&PROMPT.replace('-', ""))), derived);
     }
 
     #[test]
@@ -770,14 +944,22 @@ mod tests {
     #[test]
     fn default_betas_track_the_cli_and_keep_the_1m_window() {
         let header = beta_header(&cfg());
-        assert!(header.contains("thinking-display-updates-2026-08-18"));
+        let betas: Vec<&str> = header.split(',').collect();
+        assert!(betas.contains(&"thinking-display-updates-2026-08-18"));
+        assert!(betas.contains(&"inline-tools-2026-09-15"));
+        // Claude Code 2.1.333 sends `thread` on every request, and the API
+        // rejects the field without this beta.
+        assert!(betas.contains(&"message-threads-2026-08-12"));
+        // 2.1.333 sends mid-conversation `role: "system"` messages under
+        // `mid-conversation-system-clear-at-*` alone.
+        assert!(!betas.contains(&"mid-conversation-system-2026-04-07"));
         // A client asks for a fallback with the `fallbacks` body field, which the
         // API rejects without this beta ("fallbacks: Extra inputs are not
         // permitted"). The beta alone falls back to nothing, so the choice stays
         // with the client.
-        assert!(header.contains("server-side-fallback-2026-07-01"));
+        assert!(betas.contains(&"server-side-fallback-2026-07-01"));
         // The CLI adds it per model, but dropping it caps a 1M-window model at
         // 200K, so it stays for all.
-        assert!(header.contains("context-1m-2025-08-07"));
+        assert!(betas.contains(&"context-1m-2025-08-07"));
     }
 }

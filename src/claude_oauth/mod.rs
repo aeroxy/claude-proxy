@@ -210,12 +210,14 @@ const COUNT_TOKENS_FIELDS: &[&str] = &[
 /// cosmetic fields, config injections. Returns the serialized body plus the
 /// stream flag and the model we're sending, for logging.
 ///
-/// `session` is derived once by the caller and shared with the
-/// `x-claude-code-session-id` header, so the body and the header can't disagree.
+/// `session` and `prompt_id` are derived once by the caller and shared with the
+/// `x-claude-code-session-id` and `x-claude-code-prompt-id` headers, so the body
+/// and the headers can't disagree.
 fn build_payload(
     req: &mut Value,
     cfg: &ClaudeOAuthConfig,
     session: &str,
+    prompt_id: &str,
     count_tokens: bool,
 ) -> Result<(Vec<u8>, bool, String), Response<ProxyBody>> {
     let model_full = req
@@ -228,7 +230,6 @@ fn build_payload(
 
     let stream = req.get("stream").and_then(|s| s.as_bool()).unwrap_or(false);
 
-    let prompt_id = disguise::prompt_id(req, session);
     let prev_req = prev_request_id(session);
 
     // count_tokens still needs the system-prompt disguise (the OAuth gate applies
@@ -238,11 +239,11 @@ fn build_payload(
         if let Some(obj) = req.as_object_mut() {
             obj.retain(|key, _| COUNT_TOKENS_FIELDS.contains(&key.as_str()));
         }
-        disguise::normalize_system(req, cfg, &prompt_id, prev_req.as_deref());
+        disguise::normalize_system(req, cfg, prompt_id, prev_req.as_deref());
         return Ok((serialize_payload(req)?, false, model));
     }
 
-    disguise::normalize_system(req, cfg, &prompt_id, prev_req.as_deref());
+    disguise::normalize_system(req, cfg, prompt_id, prev_req.as_deref());
     disguise::apply_metadata(req, session, creds::account_uuid().as_deref());
     disguise::apply_cosmetic_fields(req);
     disguise::apply_inject(req, cfg);
@@ -279,12 +280,15 @@ fn apply_headers(
     token: &str,
     cfg: &ClaudeOAuthConfig,
     session: &str,
+    prompt_id: &str,
 ) -> reqwest::RequestBuilder {
     // Allowlist, not denylist: we send exactly this set, so a calling SDK can't
     // leak its own fingerprint (or an `x-api-key` that would outrank our Bearer).
     // `accept` is the SDK's fixed default even for a stream — the API streams on
-    // the body's `stream`. `x-claude-code-request-class` is the CLI's gateway hint,
-    // on by default against api.anthropic.com; every caller here is a main turn.
+    // the body's `stream`. `x-claude-code-request-class` and
+    // `x-claude-1p-request-class` are the CLI's request-class hints against
+    // api.anthropic.com; every caller here is a main turn.
+    // `x-claude-code-prompt-id` repeats the billing block's `cc_prompt_id`.
     builder = builder
         .header("accept", "application/json")
         .header("content-type", "application/json")
@@ -294,7 +298,9 @@ fn apply_headers(
         .header("x-app", "cli")
         .header("user-agent", disguise::user_agent(cfg))
         .header("x-claude-code-session-id", session)
+        .header("x-claude-code-prompt-id", prompt_id)
         .header("x-claude-code-request-class", "main")
+        .header("x-claude-1p-request-class", "main")
         .header("x-client-request-id", uuid::Uuid::new_v4().to_string())
         .header("anthropic-beta", disguise::beta_header(cfg));
     for (name, value) in disguise::STAINLESS_HEADERS {
@@ -334,11 +340,19 @@ async fn handle(
             .get("x-claude-code-session-id")
             .and_then(|v| v.to_str().ok()),
     );
+    let prompt = disguise::prompt_id(
+        &req,
+        &session,
+        client_headers
+            .get("x-claude-code-prompt-id")
+            .and_then(|v| v.to_str().ok()),
+    );
     let count_tokens = path.ends_with("/count_tokens");
-    let (payload, stream, model) = match build_payload(&mut req, cfg, &session, count_tokens) {
-        Ok(built) => built,
-        Err(resp) => return resp,
-    };
+    let (payload, stream, model) =
+        match build_payload(&mut req, cfg, &session, &prompt, count_tokens) {
+            Ok(built) => built,
+            Err(resp) => return resp,
+        };
 
     // `?beta=true` is what the CLI sends on this route.
     let url = format!("{UPSTREAM_BASE}{path}?beta=true");
@@ -378,7 +392,7 @@ async fn handle(
     }
 
     let send = |token: &str| {
-        apply_headers(client.post(&url), token, cfg, &session)
+        apply_headers(client.post(&url), token, cfg, &session, &prompt)
             .body(payload.clone())
             .send()
     };
@@ -561,6 +575,8 @@ mod tests {
         json!({"model": model, "messages": []}).to_string().into_bytes()
     }
 
+    const PROMPT: &str = "931ee6a5-aadc-40ca-830a-28b845e88e15";
+
     #[test]
     fn prefixed_model_routes_on_both_transports() {
         let map = HashMap::new();
@@ -612,7 +628,8 @@ mod tests {
             "messages": [{"role": "user", "content": "hi"}],
             "max_tokens": 100,
         });
-        let Ok((payload, stream, model)) = build_payload(&mut req, &cfg(), "sess-1", false) else {
+        let Ok((payload, stream, model)) = build_payload(&mut req, &cfg(), "sess-1", PROMPT, false)
+        else {
             panic!("a hand-built body must serialize");
         };
         assert_eq!(model, "claude-opus-5");
@@ -641,7 +658,8 @@ mod tests {
             "metadata": {"user_id": "mine"},
             "context_management": {"edits": []},
         });
-        let Ok((payload, stream, model)) = build_payload(&mut req, &cfg(), "sess-1", true) else {
+        let Ok((payload, stream, model)) = build_payload(&mut req, &cfg(), "sess-1", PROMPT, true)
+        else {
             panic!("a hand-built body must serialize");
         };
         assert_eq!(model, "claude-opus-5");
@@ -655,6 +673,27 @@ mod tests {
         assert!(system[0]["text"].as_str().unwrap().starts_with(disguise::BILLING_PREFIX));
         assert_eq!(system[1]["text"], disguise::IDENTITY_CLI);
         assert_eq!(system[2]["text"], "You are a pirate.");
+    }
+
+    #[test]
+    fn headers_carry_the_request_class_and_the_billing_blocks_prompt_id() {
+        let mut req =
+            json!({"model": "claude-opus-5", "messages": [{"role": "user", "content": "hi"}]});
+        let Ok((payload, _, _)) = build_payload(&mut req, &cfg(), "sess-1", PROMPT, false) else {
+            panic!("a hand-built body must serialize");
+        };
+        let sent: Value = serde_json::from_slice(&payload).unwrap();
+        let billing = sent["system"][0]["text"].as_str().unwrap();
+        assert!(billing.contains(&format!("cc_prompt_id={PROMPT};")));
+
+        let builder = reqwest::Client::new().post("http://127.0.0.1:9/v1/messages");
+        let built = apply_headers(builder, "tok", &cfg(), "sess-1", PROMPT)
+            .build()
+            .unwrap();
+        let header = |name: &str| built.headers().get(name).and_then(|v| v.to_str().ok());
+        assert_eq!(header("x-claude-code-prompt-id"), Some(PROMPT));
+        assert_eq!(header("x-claude-code-request-class"), Some("main"));
+        assert_eq!(header("x-claude-1p-request-class"), Some("main"));
     }
 
     /// The previous-request map is fed by a client-chosen header on a daemon

@@ -180,7 +180,7 @@ pub struct ClaudeOAuthConfig {
     pub serve_unprefixed: bool,
     /// `major.minor.patch` of the CLI we pose as: the `claude-cli/<v>`
     /// user-agent, and `cc_version` in the billing system block, where the
-    /// three-hex suffix (`2.1.280.a24`) is computed per conversation. A suffix
+    /// three-hex suffix (`2.1.333.a24`) is computed per conversation. A suffix
     /// left over from an older config is ignored.
     #[serde(default = "default_cli_version")]
     pub cli_version: String,
@@ -225,17 +225,19 @@ fn default_true() -> bool {
     true
 }
 fn default_cli_version() -> String {
-    "2.1.280".to_string()
+    "2.1.333".to_string()
 }
 fn default_entrypoint() -> String {
     "cli".to_string()
 }
 fn default_agent_sdk_version() -> String {
-    "0.3.280".to_string()
+    "0.3.333".to_string()
 }
 
-/// The `anthropic-beta` list a real `claude-cli` (2.1.280) sends on a main-loop
-/// request, in its order, plus `server-side-fallback-2026-07-01`.
+/// The `anthropic-beta` list a real `claude-cli` (2.1.333) sends on a main-loop
+/// request, in its order, plus two it adds only to some requests:
+/// `context-1m-2025-08-07` and `server-side-fallback-2026-07-01`. The list is the
+/// same on a thread's first request and on its continuations.
 ///
 /// The CLI sends that beta only together with a `fallbacks` body field, which
 /// asks the server to retry a refused request on another model. The API rejects
@@ -257,13 +259,13 @@ fn default_betas() -> Vec<String> {
         "oauth-2025-04-20",
         "context-1m-2025-08-07",
         "interleaved-thinking-2025-05-14",
-        "thinking-token-count-2026-05-13",
         "context-management-2025-06-27",
         "prompt-caching-scope-2026-01-05",
-        "mid-conversation-system-2026-04-07",
         "per-turn-control-2026-07-01",
         "mid-conversation-tool-changes-2026-07-01",
+        "inline-tools-2026-09-15",
         "advisor-tool-2026-03-01",
+        "thinking-token-count-2026-05-13",
         "advanced-tool-use-2025-11-20",
         "mid-conversation-system-clear-at-2026-08-21",
         "effort-2025-11-24",
@@ -272,6 +274,7 @@ fn default_betas() -> Vec<String> {
         "server-side-fallback-2026-07-01",
         "extended-cache-ttl-2025-04-11",
         "cache-diagnosis-2026-04-07",
+        "message-threads-2026-08-12",
     ]
     .iter()
     .map(|s| s.to_string())
