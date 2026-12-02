@@ -5,7 +5,10 @@
 //! Three tiers, deliberately kept apart (see `wiki/claude-oauth.md`):
 //!
 //! - **Auth-critical** — the identity system block and the `oauth-2025-04-20`
-//!   beta. Without these the OAuth credential is rejected.
+//!   beta. Without these the OAuth credential is rejected. One exemption: a
+//!   `thread` continuation gets no identity block, since the thread keeps the
+//!   system prompt it was created with, and the CLI's own continuations carry
+//!   only the billing block.
 //! - **Cosmetic** — the billing system block, user-agent, `x-app`, the
 //!   `x-stainless-*` set, session/request ids, `metadata.user_id`,
 //!   `diagnostics`. Zero effect on generation; injected unconditionally.
@@ -279,12 +282,14 @@ fn continued_message(req: &Value) -> Option<&str> {
 /// every tool-result-only continuation of every conversation the same session,
 /// and with it another conversation's `cc_prev_req`. A session keyed this way has
 /// no earlier call on record, so a continuation goes without `cc_prev_req`
-/// rather than borrowing one.
+/// rather than borrowing one. A continuation that names no message has nothing
+/// stable to key on at all, so it gets a fresh session of its own.
 pub fn session_id(req: &Value, client_session: Option<&str>) -> String {
     match client_session {
         Some(s) if !s.is_empty() => s.to_string(),
-        _ => match continued_message(req).filter(|m| !m.is_empty()) {
-            Some(prev) => stable_uuid(&format!("claude-proxy-thread:{prev}")),
+        _ => match continued_message(req) {
+            Some(prev) if !prev.is_empty() => stable_uuid(&format!("claude-proxy-thread:{prev}")),
+            Some(_) => uuid::Uuid::new_v4().to_string(),
             None => stable_uuid(&format!("claude-proxy-session:{}", first_user_text(req))),
         },
     }
@@ -387,7 +392,10 @@ pub fn prompt_id(req: &Value, session: &str, client_prompt: Option<&str>) -> Str
                 .split(';')
                 .find_map(|field| field.trim().strip_prefix("cc_prompt_id="))
         })
-        .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_graphic()));
+        // What an HTTP header value may hold: visible ASCII, space and tab.
+        .filter(|id| {
+            !id.is_empty() && id.bytes().all(|b| b == b'\t' || (b' '..=b'~').contains(&b))
+        });
     if let Some(id) = from_billing.or(client_prompt.filter(is_uuid)) {
         return id.to_string();
     }
@@ -859,6 +867,8 @@ mod tests {
         // repeats it even when it isn't a UUID...
         let odd = json!({"system": [{"type": "text", "text": billing("not-a-uuid")}]});
         assert_eq!(prompt_id(&odd, "sess", Some(other)), "not-a-uuid");
+        let spaced = json!({"system": [{"type": "text", "text": billing("a b")}]});
+        assert_eq!(prompt_id(&spaced, "sess", Some(other)), "a b");
         // ...unless it couldn't be a header value at all.
         let broken = json!({"system": [{"type": "text", "text": billing("a\nb")}]});
         assert_eq!(prompt_id(&broken, "sess", Some(other)), other);
@@ -974,6 +984,15 @@ mod tests {
         let (sa, sb) = (session_id(&a2, None), session_id(&b2, None));
         assert_ne!(sa, sb);
         assert_ne!(prompt_id(&a2, &sa, None), prompt_id(&b2, &sb, None));
+        // One that names no message has nothing stable to key on, so it gets a
+        // session of its own rather than one hashed from its newest turn.
+        let unnamed = json!({
+            "thread": {"type": "continue"},
+            "messages": [{"role": "user", "content": "go on"}],
+        });
+        let plain = json!({"messages": [{"role": "user", "content": "go on"}]});
+        assert_ne!(session_id(&unnamed, None), session_id(&plain, None));
+        assert_ne!(session_id(&unnamed, None), session_id(&unnamed, None));
         // A session the client names still wins.
         assert_eq!(session_id(&a, Some("abc")), "abc");
     }
