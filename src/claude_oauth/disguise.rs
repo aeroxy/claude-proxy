@@ -392,7 +392,13 @@ pub fn prompt_id(req: &Value, session: &str, client_prompt: Option<&str>) -> Str
         return id.to_string();
     }
     let (index, text) = last_human_turn(req);
-    stable_uuid(&format!("claude-proxy-prompt:{session}:{index}:{text}"))
+    // A continuation's positions count within its newest turn only, so the same
+    // words sent twice would hash alike; the message it continues tells them apart.
+    let seed = match continued_message(req).filter(|m| !m.is_empty()) {
+        Some(prev) => format!("claude-proxy-prompt:{session}:{prev}:{index}:{text}"),
+        None => format!("claude-proxy-prompt:{session}:{index}:{text}"),
+    };
+    stable_uuid(&seed)
 }
 
 /// Set `metadata.user_id` to the CLI's shape: a JSON *string* holding
@@ -970,6 +976,23 @@ mod tests {
         assert_ne!(prompt_id(&a2, &sa, None), prompt_id(&b2, &sb, None));
         // A session the client names still wins.
         assert_eq!(session_id(&a, Some("abc")), "abc");
+    }
+
+    #[test]
+    fn repeated_prompts_on_a_continuation_get_their_own_prompt_ids() {
+        // With a session the client names, the same words at the same position
+        // of two continuations would hash alike; the message each continues
+        // tells them apart.
+        let continuation = |prev: &str| {
+            json!({
+                "thread": {"type": "continue", "previous_message_id": prev},
+                "messages": [{"role": "user", "content": "run it again"}],
+            })
+        };
+        assert_ne!(
+            prompt_id(&continuation("msg_a"), "sess", None),
+            prompt_id(&continuation("msg_b"), "sess", None)
+        );
     }
 
     #[test]
