@@ -201,11 +201,7 @@ pub fn normalize_system(
     let has_billing = blocks
         .first()
         .is_some_and(|b| block_text(b).starts_with(BILLING_PREFIX));
-    let continues_thread = req
-        .get("thread")
-        .and_then(|t| t.get("type"))
-        .and_then(|t| t.as_str())
-        == Some("continue");
+    let continues_thread = continued_message(req).is_some();
 
     if !has_identity && !continues_thread {
         // Slot the identity *after* a billing block the client already sent —
@@ -260,12 +256,37 @@ fn first_user_text(req: &Value) -> String {
     }
 }
 
+/// The message a `thread` continuation picks up from (`""` when it names none),
+/// or `None` when the request isn't one.
+fn continued_message(req: &Value) -> Option<&str> {
+    let thread = req.get("thread")?;
+    if thread.get("type").and_then(|t| t.as_str()) != Some("continue") {
+        return None;
+    }
+    Some(
+        thread
+            .get("previous_message_id")
+            .and_then(|m| m.as_str())
+            .unwrap_or_default(),
+    )
+}
+
 /// Session id for this request: the client's own if it sent one, else derived
 /// from the conversation's opening message so it stays put across turns.
+///
+/// A `thread` continuation carries only its newest turn, not the opening, so it
+/// is keyed on the message it continues instead. Hashing the turn would hand
+/// every tool-result-only continuation of every conversation the same session,
+/// and with it another conversation's `cc_prev_req`. A session keyed this way has
+/// no earlier call on record, so a continuation goes without `cc_prev_req`
+/// rather than borrowing one.
 pub fn session_id(req: &Value, client_session: Option<&str>) -> String {
     match client_session {
         Some(s) if !s.is_empty() => s.to_string(),
-        _ => stable_uuid(&format!("claude-proxy-session:{}", first_user_text(req))),
+        _ => match continued_message(req).filter(|m| !m.is_empty()) {
+            Some(prev) => stable_uuid(&format!("claude-proxy-thread:{prev}")),
+            None => stable_uuid(&format!("claude-proxy-session:{}", first_user_text(req))),
+        },
     }
 }
 
@@ -917,6 +938,32 @@ mod tests {
     fn client_session_header_wins() {
         let req = json!({"messages": []});
         assert_eq!(session_id(&req, Some("abc")), "abc");
+    }
+
+    #[test]
+    fn a_continuation_without_a_session_header_keys_on_the_message_it_continues() {
+        let continuation = |prev: &str, content: Value| {
+            json!({
+                "thread": {"type": "continue", "previous_message_id": prev},
+                "messages": [{"role": "user", "content": content}],
+            })
+        };
+        // Hashing the newest turn gave every tool-result-only continuation of
+        // every conversation one session, and with it another conversation's
+        // `cc_prev_req`.
+        let tool_result = json!([{"type": "tool_result", "tool_use_id": "t", "content": "ok"}]);
+        let a = continuation("msg_a", tool_result.clone());
+        let b = continuation("msg_b", tool_result);
+        assert_ne!(session_id(&a, None), session_id(&b, None));
+        // The same words as the newest turn of two conversations are two
+        // sessions, and two prompt ids.
+        let a2 = continuation("msg_a", json!("go on"));
+        let b2 = continuation("msg_b", json!("go on"));
+        let (sa, sb) = (session_id(&a2, None), session_id(&b2, None));
+        assert_ne!(sa, sb);
+        assert_ne!(prompt_id(&a2, &sa, None), prompt_id(&b2, &sb, None));
+        // A session the client names still wins.
+        assert_eq!(session_id(&a, Some("abc")), "abc");
     }
 
     #[test]

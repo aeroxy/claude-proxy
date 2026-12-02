@@ -259,6 +259,10 @@ but **no identity block**. Claude Code 2.1.333 opens a server-side thread on a
 conversation's first request (`thread: {"type": "create"}`) and from then on sends
 only the newest turn with a `continue`; the thread keeps the system prompt it was
 created with, and the CLI's own continuations carry only the billing block.
+Without an `x-claude-code-session-id`, a continuation's session is keyed on the
+message it continues, since its newest turn alone can't identify the
+conversation; it then goes without `cc_prev_req` rather than borrowing another
+conversation's.
 
 ## Two behaviors worth knowing
 
