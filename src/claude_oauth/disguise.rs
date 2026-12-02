@@ -147,7 +147,8 @@ fn version_fingerprint(req: &Value, version: &str) -> String {
 /// and is **omitted when there is none** (a fresh session) rather than faked;
 /// `cc_prompt_id` is [`prompt_id`]; `cc_turn_origin` is always `human`, the
 /// origin of a typed prompt, since every caller here is one; the two indices are
-/// [`turn_position`].
+/// [`turn_position`], left out of a `thread` continuation, whose position this
+/// request alone can't tell.
 ///
 /// Both injected blocks deliberately omit `cache_control`: a real CLI puts its
 /// breakpoints on later blocks, and spending one here would take it from the
@@ -224,10 +225,15 @@ pub fn normalize_system(
             billing.push_str(&format!(" cc_prev_req={prev};"));
         }
         billing.push_str(&format!(" cc_prompt_id={prompt_id}; cc_turn_origin=human;"));
-        let (prompt_index, turn_index) = turn_position(req);
-        billing.push_str(&format!(
-            " cc_prompt_index={prompt_index}; cc_turn_index={turn_index};"
-        ));
+        // A continuation carries only its newest turn, so its place in the
+        // conversation is unknown here. The CLI drops both fields when it doesn't
+        // know them either, which beats a count restarted at 1.
+        if !continues_thread {
+            let (prompt_index, turn_index) = turn_position(req);
+            billing.push_str(&format!(
+                " cc_prompt_index={prompt_index}; cc_turn_index={turn_index};"
+            ));
+        }
         blocks.insert(0, json!({"type": "text", "text": billing}));
     }
 
@@ -730,6 +736,10 @@ mod tests {
         let t = texts(&bare);
         assert_eq!(t.len(), 1);
         assert!(t[0].starts_with(BILLING_PREFIX));
+        // It carries only its newest turn, so where it sits in the conversation
+        // is unknown: no indices, rather than a count restarted at 1.
+        assert!(!t[0].contains("cc_prompt_index") && !t[0].contains("cc_turn_index"));
+        assert!(t[0].ends_with("cc_turn_origin=human;"));
 
         let client_billing =
             "x-anthropic-billing-header: cc_version=9.9.9; cc_entrypoint=cli; cch=abcde;";

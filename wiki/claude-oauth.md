@@ -178,9 +178,10 @@ is the design rule — see [src/claude_oauth/disguise.rs](../src/claude_oauth/di
   `system` and others, but every caller of this surface is a typed prompt.
   `cc_turn_index` counts the user turns (a typed prompt or a round of tool
   results) from 1, and `cc_prompt_index` the typed prompts among them, using the
-  same test as `cc_prompt_id`. The CLI drops both after compacting a
-  conversation, which a transcript doesn't show, so here a compacted
-  conversation counts from its new start.
+  same test as `cc_prompt_id`. The CLI drops both when it doesn't know them, as
+  after compacting a conversation, which a transcript doesn't show, so here a
+  compacted conversation counts from its new start. A thread continuation leaves
+  both out: it carries only the newest turn, so its position is unknown here.
 - **Neither injected block carries `cache_control`** — a real CLI puts its
   breakpoints on later blocks, and spending one here would take it from the
   client's budget of four.
