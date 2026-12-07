@@ -703,11 +703,10 @@ async fn handle_request(
             // routing decision above feeds the key's mode, so the two surfaces
             // that share this path never share an in-flight entry, and the
             // Claude-OAuth one also keys on the client's betas, which it forwards.
-            let betas = crate::claude_oauth::dedup_betas(&parts.headers);
-            let mode = if claude_cfg.is_some() {
-                DedupMode::RoutedClaude { betas: &betas }
-            } else {
-                DedupMode::RoutedGemini
+            let betas = claude_cfg.map(|_| crate::claude_oauth::dedup_betas(&parts.headers));
+            let mode = match betas.as_deref() {
+                Some(betas) => DedupMode::RoutedClaude { betas },
+                None => DedupMode::RoutedGemini,
             };
             let dedup_key = dedup_key(mode, &method, &url, &String::from_utf8_lossy(&raw_body));
             let dedup_guard = match dedup_or_replay(&dedup_key, &url).await {
