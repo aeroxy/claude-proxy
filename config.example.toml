@@ -97,12 +97,15 @@ agent_sdk_version = "0.3.333"
 # preserves mcpOAuth / pluginSecrets / organizationUuid.
 write_back = true
 
-# The `anthropic-beta` header, sent verbatim on every request. NOT unioned with
-# the client's — Anthropic 400s on values it doesn't recognize. If a client needs
-# a beta, add it here. The default carries `server-side-fallback-2026-07-01`,
-# without which a client's `fallbacks` field is rejected; the beta alone falls
-# back to nothing. `fallback-credit-*` is deliberately absent: it lets the API
-# spend credits once the subscription quota is gone, which is the client's call.
+# The start of the `anthropic-beta` header, sent in this order on every request
+# and followed by the client's own betas (deduped). A beta the API doesn't
+# recognize gets the API's own 400, as it would sent direct. The default carries
+# `server-side-fallback-2026-07-01`, without which a client's `fallbacks` field
+# is rejected; the beta alone falls back to nothing. Spend is the operator's
+# call: a client's `fallback-credit-*` (API credits once the subscription quota
+# is gone) and `fast-mode-*` betas are refused unless the exact value is listed
+# here, and a fast `speed` in the body is dropped unless some `fast-mode-*`
+# value is.
 # betas = ["oauth-2025-04-20", "claude-code-20250219", ...]
 
 # Model aliases, applied after the prefix is stripped.
