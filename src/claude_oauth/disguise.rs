@@ -15,7 +15,10 @@
 //! - **Semantic** — `context_management`, `output_config`, `thinking`,
 //!   `temperature`, … Forwarded when the client sends them, **never invented**,
 //!   because inventing them would silently change what the caller asked for.
-//!   `[claude_oauth.inject]` is the escape hatch for doing it deliberately.
+//!   `[claude_oauth.inject]` is the escape hatch for doing it deliberately. The
+//!   client's own `anthropic-beta` values are semantic too ([`merge_betas`]).
+//!   Spend is the one exception: a client's billing betas are refused, and a
+//!   fast-mode `speed` dropped, unless `[claude_oauth] betas` opts in.
 
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -33,9 +36,15 @@ pub const IDENTITY_CLI: &str = "You are Claude Code, Anthropic's official CLI fo
 pub const IDENTITY_SDK: &str =
     "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK.";
 
-/// Common prefix of both identity strings — what the idempotency check matches,
-/// so a client that already sent either variant isn't given a second one.
-const IDENTITY_PREFIX: &str = "You are Claude Code, Anthropic's official CLI for Claude";
+/// Opening words of every identity block the real CLI sends: what the
+/// idempotency check matches, so a client that already sent one isn't given a
+/// second. The first covers both strings above. The second is the Agent SDK's
+/// own wording, which Claude Code 2.1.337 lists beside them and which shares no
+/// prefix with them.
+const IDENTITY_PREFIXES: &[&str] = &[
+    "You are Claude Code, Anthropic's official CLI for Claude",
+    "You are a Claude agent, built on Anthropic's Claude Agent SDK",
+];
 
 /// Injected when the client omitted `max_tokens`, which the API requires.
 const DEFAULT_MAX_TOKENS: u64 = 32_000;
@@ -163,8 +172,9 @@ fn version_fingerprint(req: &Value, version: &str) -> String {
 ///
 /// Idempotent — a client that already sent either block (Claude Code itself,
 /// arriving over the MITM path) keeps its own, which is more accurate than ours.
-/// The identity check is a **prefix** match (so both wordings count) scanning only
-/// the **first three** blocks, which is where a real CLI puts it. A client that
+/// The identity check is a **prefix** match against [`IDENTITY_PREFIXES`] (so
+/// every wording the CLI uses counts) scanning only the **first three** blocks,
+/// which is where a real CLI puts it. A client that
 /// buries its identity block deeper than that gets a second copy prepended —
 /// harmless (the gate passes either way) but worth knowing before chasing a
 /// duplicated prompt.
@@ -197,10 +207,10 @@ pub fn normalize_system(
         .join("\u{1f}");
     let cch = hex_digest(&joined, 5);
 
-    let has_identity = blocks
-        .iter()
-        .take(3)
-        .any(|b| block_text(b).starts_with(IDENTITY_PREFIX));
+    let has_identity = blocks.iter().take(3).any(|b| {
+        let text = block_text(b);
+        IDENTITY_PREFIXES.iter().any(|p| text.starts_with(p))
+    });
     let has_billing = blocks
         .first()
         .is_some_and(|b| block_text(b).starts_with(BILLING_PREFIX));
@@ -478,38 +488,74 @@ pub fn resolve_model(model_full: &str, cfg: &ClaudeOAuthConfig) -> String {
         .unwrap_or_else(|| bare.to_string())
 }
 
-/// The `anthropic-beta` header: exactly the configured list, deduped.
+/// Client betas refused unless `[claude_oauth] betas` lists that exact value,
+/// because both can spend beyond the subscription: `fallback-credit-*`
+/// authorizes API credits once the quota runs out, and `fast-mode-*` asks for
+/// pricier fast output (its `speed` field is handled by [`strip_fast_mode`]).
+/// This is a denylist, so a billing beta Anthropic adds later is forwarded until
+/// it's added here.
+const BLOCKED_CLIENT_BETA_PREFIXES: &[&str] = &["fallback-credit-", "fast-mode-"];
+
+/// The `anthropic-beta` header: `[claude_oauth] betas` in order, then the
+/// client's own values in the client's order, deduped exactly. Returns the
+/// header and the client betas refused under [`BLOCKED_CLIENT_BETA_PREFIXES`],
+/// from one pass, so the warning can't disagree with what was sent. Without a
+/// client header the result is exactly the configured list.
 ///
-/// The client's own values are deliberately **not** merged in. Anthropic rejects
-/// any beta it doesn't recognize with a hard 400 (`Unexpected value(s) … for the
-/// `anthropic-beta` header`), so forwarding a caller's list turns one stray
-/// identifier into a total failure — and we have no way to tell a valid unknown
-/// beta from a typo. Sending a fixed list is also what a real `claude-cli` does.
-/// A client needing a beta we don't send is a `[claude_oauth] betas` edit away;
-/// [`dropped_client_betas`] makes that visible in the log.
-pub fn beta_header(cfg: &ClaudeOAuthConfig) -> String {
+/// The client's values are semantic, like its body fields: many pair with a body
+/// field the API rejects without them. Claude Code's Auto Mode sends `safeguards`
+/// with `dangerous-tool-use-2026-09-03`, and with the beta dropped every turn
+/// failed on `safeguards: Extra inputs are not permitted`, so dropping never
+/// avoided a 400, it only moved it. A beta the API doesn't recognize still 400s
+/// (`Unexpected value(s) … for the anthropic-beta header`), as it would for the
+/// same client talking to the API directly.
+pub fn merge_betas<'a>(
+    cfg: &'a ClaudeOAuthConfig,
+    client: impl Iterator<Item = &'a str>,
+) -> (String, Vec<String>) {
     let mut out: Vec<&str> = Vec::new();
-    for beta in &cfg.betas {
-        let beta = beta.trim();
-        if !beta.is_empty() && !out.contains(&beta) {
+    let mut refused: Vec<String> = Vec::new();
+    let configured = cfg.betas.iter().map(|b| (false, b.trim()));
+    let requested = client.flat_map(|v| v.split(',')).map(|b| (true, b.trim()));
+    for (from_client, beta) in configured.chain(requested) {
+        if beta.is_empty() || out.contains(&beta) || refused.iter().any(|r| r == beta) {
+            continue;
+        }
+        if from_client
+            && BLOCKED_CLIENT_BETA_PREFIXES
+                .iter()
+                .any(|p| beta.starts_with(p))
+        {
+            refused.push(beta.to_string());
+        } else {
             out.push(beta);
         }
     }
-    out.join(",")
+    (out.join(","), refused)
 }
 
-/// Client-requested betas that [`beta_header`] won't forward, so the caller can
-/// say so out loud instead of silently changing the request's capabilities.
-pub fn dropped_client_betas(client_betas: Option<&str>, cfg: &ClaudeOAuthConfig) -> Vec<String> {
-    let Some(client) = client_betas else {
-        return Vec::new();
-    };
-    client
-        .split(',')
-        .map(|b| b.trim())
-        .filter(|b| !b.is_empty() && !cfg.betas.iter().any(|c| c.trim() == *b))
-        .map(|b| b.to_string())
-        .collect()
+/// Drop a non-`standard` `speed` from the body unless `[claude_oauth] betas`
+/// lists a `fast-mode-*` beta, returning the dropped value for the log.
+///
+/// Refusing the client's `fast-mode-*` beta isn't enough on its own: the API
+/// reads `speed` without it (an organization without fast mode answers
+/// `"speed": "fast"` with `Fast mode is not enabled for your organization`, not
+/// with `Extra inputs are not permitted`), so the field is what asks for the
+/// faster, pricier output. Without it the request runs at standard speed rather
+/// than failing or spending.
+pub fn strip_fast_mode(req: &mut Value, cfg: &ClaudeOAuthConfig) -> Option<Value> {
+    if cfg.betas.iter().any(|b| b.trim().starts_with("fast-mode-")) {
+        return None;
+    }
+    let body = req.as_object_mut()?;
+    let fast = body
+        .get("speed")
+        .is_some_and(|s| s.as_str() != Some("standard"));
+    if fast {
+        body.remove("speed")
+    } else {
+        None
+    }
 }
 
 /// `user-agent` value: `claude-cli/<major.minor.patch> (external, <entrypoint>)`,
@@ -593,14 +639,23 @@ mod tests {
 
     #[test]
     fn real_claude_code_body_is_left_alone() {
-        let mut req = json!({"system": [
-            {"type": "text", "text": "x-anthropic-billing-header: cc_version=9.9.9; cc_entrypoint=cli; cch=abcde;"},
-            {"type": "text", "text": IDENTITY_SDK},
-            {"type": "text", "text": "harness", "cache_control": {"type": "ephemeral"}},
-        ]});
-        let before = req.clone();
-        normalize_system(&mut req, &cfg(), PROMPT, None);
-        assert_eq!(req, before);
+        // Every identity wording Claude Code 2.1.337 sends, the Agent SDK's own
+        // included, which shares no prefix with the other two.
+        let identities = [
+            IDENTITY_CLI,
+            IDENTITY_SDK,
+            "You are a Claude agent, built on Anthropic's Claude Agent SDK.",
+        ];
+        for identity in identities {
+            let mut req = json!({"system": [
+                {"type": "text", "text": "x-anthropic-billing-header: cc_version=9.9.9; cc_entrypoint=cli; cch=abcde;"},
+                {"type": "text", "text": identity},
+                {"type": "text", "text": "harness", "cache_control": {"type": "ephemeral"}},
+            ]});
+            let before = req.clone();
+            normalize_system(&mut req, &cfg(), PROMPT, None);
+            assert_eq!(req, before, "{identity}");
+        }
     }
 
     #[test]
@@ -902,30 +957,103 @@ mod tests {
         assert_ne!(texts(&a)[0], texts(&b)[0]);
     }
 
+    /// The outgoing `anthropic-beta` header and the refused client betas for one
+    /// client header value (`None`: the client sent none).
+    fn merged(cfg: &ClaudeOAuthConfig, client: Option<&str>) -> (String, Vec<String>) {
+        merge_betas(cfg, client.into_iter())
+    }
+
     #[test]
     fn beta_header_carries_the_mandatory_oauth_beta_once() {
-        let header = beta_header(&cfg());
-        assert!(header.contains("oauth-2025-04-20"));
+        let (header, _) = merged(&cfg(), Some("oauth-2025-04-20"));
         assert!(header.contains("claude-code-20250219"));
         assert_eq!(header.matches("oauth-2025-04-20").count(), 1);
     }
 
     #[test]
-    fn unknown_client_betas_are_not_forwarded() {
-        // Anthropic 400s on unrecognized values, so a caller's stray beta must
-        // never reach it.
-        let header = beta_header(&cfg());
-        assert!(!header.contains("my-custom-beta"));
+    fn no_client_header_sends_exactly_the_configured_list() {
+        let c = cfg();
+        let (header, refused) = merged(&c, None);
+        assert_eq!(header, c.betas.join(","));
+        assert!(refused.is_empty());
+    }
+
+    #[test]
+    fn client_betas_follow_the_configured_list_in_client_order() {
+        // What Claude Code 2.1.337 sent beyond the configured list. Auto Mode's
+        // `safeguards` field needs `dangerous-tool-use-2026-09-03`: with the
+        // beta dropped, every turn failed on `safeguards: Extra inputs are not
+        // permitted`.
+        let c = cfg();
+        let client = "oauth-2025-04-20, dangerous-tool-use-2026-09-03,afk-mode-2026-01-31,,\
+                      redact-thinking-2026-02-12,structured-outputs-2025-12-15,afk-mode-2026-01-31";
+        let (header, refused) = merged(&c, Some(client));
+        let extra = "dangerous-tool-use-2026-09-03,afk-mode-2026-01-31,\
+                     redact-thinking-2026-02-12,structured-outputs-2025-12-15";
+        assert_eq!(header, format!("{},{extra}", c.betas.join(",")));
+        assert!(refused.is_empty());
+    }
+
+    #[test]
+    fn unknown_client_betas_are_forwarded_for_the_api_to_judge() {
+        // This used to pin the opposite: a fixed list, so a stray beta couldn't
+        // 400 the request. But dropping broke every beta that pairs with a body
+        // field, and a value the API doesn't know 400s here exactly as it would
+        // for the same client talking to the API directly.
+        let (header, refused) = merged(&cfg(), Some("my-custom-beta"));
+        assert!(header.ends_with(",my-custom-beta"));
+        assert!(refused.is_empty());
+    }
+
+    #[test]
+    fn client_billing_betas_are_refused_unless_configured() {
+        let client = "fallback-credit-2026-06-01,fast-mode-2026-02-01,afk-mode-2026-01-31,\
+                      fast-mode-2026-02-01";
+        let (header, refused) = merged(&cfg(), Some(client));
+        assert!(!header.contains("fallback-credit"));
+        assert!(!header.contains("fast-mode"));
+        assert!(header.ends_with(",afk-mode-2026-01-31"));
         assert_eq!(
-            dropped_client_betas(Some("my-custom-beta,oauth-2025-04-20"), &cfg()),
-            vec!["my-custom-beta".to_string()]
+            refused,
+            ["fallback-credit-2026-06-01", "fast-mode-2026-02-01"]
         );
-        assert!(dropped_client_betas(None, &cfg()).is_empty());
+
+        // Listing the exact value opts in. A client's other date of it is still
+        // not the operator's choice.
+        let mut c = cfg();
+        c.betas.push("fallback-credit-2026-06-01".into());
+        let (header, refused) = merged(
+            &c,
+            Some("fallback-credit-2026-06-01,fallback-credit-2026-09-01"),
+        );
+        assert_eq!(header.matches("fallback-credit-").count(), 1);
+        assert!(header.ends_with(",fallback-credit-2026-06-01"));
+        assert_eq!(refused, ["fallback-credit-2026-09-01"]);
     }
 
     #[test]
     fn fallback_credit_is_not_enabled_by_default() {
-        assert!(!beta_header(&cfg()).contains("fallback-credit"));
+        assert!(!merged(&cfg(), None).0.contains("fallback-credit"));
+    }
+
+    #[test]
+    fn fast_mode_speed_is_dropped_unless_configured() {
+        // The API reads `speed` without the beta (an organization without fast
+        // mode answers `Fast mode is not enabled for your organization`), so the
+        // field, not just the beta, is what has to go.
+        let mut req = json!({"speed": "fast", "max_tokens": 1});
+        assert_eq!(strip_fast_mode(&mut req, &cfg()), Some(json!("fast")));
+        assert_eq!(req, json!({"max_tokens": 1}));
+
+        let mut standard = json!({"speed": "standard"});
+        assert_eq!(strip_fast_mode(&mut standard, &cfg()), None);
+        assert_eq!(standard, json!({"speed": "standard"}));
+
+        let mut c = cfg();
+        c.betas.push("fast-mode-2026-02-01".into());
+        let mut opted_in = json!({"speed": "fast"});
+        assert_eq!(strip_fast_mode(&mut opted_in, &c), None);
+        assert_eq!(opted_in, json!({"speed": "fast"}));
     }
 
     #[test]
@@ -1097,7 +1225,7 @@ mod tests {
 
     #[test]
     fn default_betas_track_the_cli_and_keep_the_1m_window() {
-        let header = beta_header(&cfg());
+        let (header, _) = merged(&cfg(), None);
         let betas: Vec<&str> = header.split(',').collect();
         assert!(betas.contains(&"thinking-display-updates-2026-08-18"));
         assert!(betas.contains(&"inline-tools-2026-09-15"));

@@ -207,8 +207,9 @@ const COUNT_TOKENS_FIELDS: &[&str] = &[
 ];
 
 /// Build the disguised upstream payload: real model name, CLI-shaped `system`,
-/// cosmetic fields, config injections. Returns the serialized body plus the
-/// stream flag and the model we're sending, for logging.
+/// cosmetic fields, config injections, and a fast-mode `speed` dropped unless
+/// configured ([`disguise::strip_fast_mode`]). Returns the serialized body plus
+/// the stream flag and the model we're sending, for logging.
 ///
 /// `session` and `prompt_id` are derived once by the caller and shared with the
 /// `x-claude-code-session-id` and `x-claude-code-prompt-id` headers, so the body
@@ -243,6 +244,14 @@ fn build_payload(
         return Ok((serialize_payload(req)?, false, model));
     }
 
+    if let Some(speed) = disguise::strip_fast_mode(req, cfg) {
+        warn!(
+            "claude-oauth: dropped `speed: {}` from the body: fast mode bills beyond the \
+             subscription, so this request runs at standard speed. List a `fast-mode-*` beta in \
+             `[claude_oauth] betas` to allow it.",
+            speed
+        );
+    }
     disguise::normalize_system(req, cfg, prompt_id, prev_req.as_deref());
     disguise::apply_metadata(req, session, creds::account_uuid().as_deref());
     disguise::apply_cosmetic_fields(req);
@@ -273,14 +282,25 @@ fn serialize_payload(req: &Value) -> Result<Vec<u8>, Response<ProxyBody>> {
     })
 }
 
+/// Every `anthropic-beta` value the client sent. Repeated header lines are one
+/// comma-separated list, so all of them count, not just the first.
+fn client_betas(headers: &HeaderMap) -> impl Iterator<Item = &str> {
+    headers
+        .get_all("anthropic-beta")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+}
+
 /// Apply the header disguise to an outgoing request builder. `token` is the
 /// Bearer credential; the client's own auth headers never reach upstream.
+/// `betas` is the merged `anthropic-beta` value ([`disguise::merge_betas`]).
 fn apply_headers(
     mut builder: reqwest::RequestBuilder,
     token: &str,
     cfg: &ClaudeOAuthConfig,
     session: &str,
     prompt_id: &str,
+    betas: &str,
 ) -> reqwest::RequestBuilder {
     // Allowlist, not denylist: we send exactly this set, so a calling SDK can't
     // leak its own fingerprint (or an `x-api-key` that would outrank our Bearer).
@@ -302,7 +322,7 @@ fn apply_headers(
         .header("x-claude-code-request-class", "main")
         .header("x-claude-1p-request-class", "main")
         .header("x-client-request-id", uuid::Uuid::new_v4().to_string())
-        .header("anthropic-beta", disguise::beta_header(cfg));
+        .header("anthropic-beta", betas);
     for (name, value) in disguise::STAINLESS_HEADERS {
         builder = builder.header(*name, *value);
     }
@@ -373,26 +393,21 @@ async fn handle(
         path, model, stream
     );
 
-    // The upstream POST reuses the proxy's shared client on purpose: it keeps
-    // `upstream_proxy` chaining (Proxyman) working, and api.anthropic.com isn't
-    // us, so there's no loop. Only the *token refresh* needs `no_proxy()`.
-    let dropped = disguise::dropped_client_betas(
-        client_headers
-            .get("anthropic-beta")
-            .and_then(|v| v.to_str().ok()),
-        cfg,
-    );
-    if !dropped.is_empty() {
+    // Merged once, outside `send`, which runs twice on the 401 retry.
+    let (betas, refused) = disguise::merge_betas(cfg, client_betas(client_headers));
+    if !refused.is_empty() {
         warn!(
-            "claude-oauth: not forwarding client-requested beta(s) [{}] — Anthropic 400s on values \
-             it doesn't recognize, so only `[claude_oauth] betas` is sent. Add them there if the \
-             request needs them.",
-            dropped.join(", ")
+            "claude-oauth: not forwarding client beta(s) [{}]: they can spend beyond the \
+             subscription. List the exact value in `[claude_oauth] betas` to allow it.",
+            refused.join(", ")
         );
     }
 
+    // The upstream POST reuses the proxy's shared client on purpose: it keeps
+    // `upstream_proxy` chaining (Proxyman) working, and api.anthropic.com isn't
+    // us, so there's no loop. Only the *token refresh* needs `no_proxy()`.
     let send = |token: &str| {
-        apply_headers(client.post(&url), token, cfg, &session, &prompt)
+        apply_headers(client.post(&url), token, cfg, &session, &prompt, &betas)
             .body(payload.clone())
             .send()
     };
@@ -686,14 +701,66 @@ mod tests {
         let billing = sent["system"][0]["text"].as_str().unwrap();
         assert!(billing.contains(&format!("cc_prompt_id={PROMPT};")));
 
+        let (betas, _) = disguise::merge_betas(&cfg(), std::iter::empty());
         let builder = reqwest::Client::new().post("http://127.0.0.1:9/v1/messages");
-        let built = apply_headers(builder, "tok", &cfg(), "sess-1", PROMPT)
+        let built = apply_headers(builder, "tok", &cfg(), "sess-1", PROMPT, &betas)
             .build()
             .unwrap();
         let header = |name: &str| built.headers().get(name).and_then(|v| v.to_str().ok());
         assert_eq!(header("x-claude-code-prompt-id"), Some(PROMPT));
         assert_eq!(header("x-claude-code-request-class"), Some("main"));
         assert_eq!(header("x-claude-1p-request-class"), Some("main"));
+    }
+
+    #[test]
+    fn every_client_beta_header_line_reaches_upstream() {
+        // Repeated header lines are one list; reading only the first would drop
+        // the rest exactly the way the old fixed list did.
+        let mut headers = HeaderMap::new();
+        for line in [
+            "dangerous-tool-use-2026-09-03,afk-mode-2026-01-31",
+            "fast-mode-2026-02-01",
+            "redact-thinking-2026-02-12",
+        ] {
+            headers.append("anthropic-beta", line.parse().unwrap());
+        }
+        let (betas, refused) = disguise::merge_betas(&cfg(), client_betas(&headers));
+        assert_eq!(refused, ["fast-mode-2026-02-01"]);
+
+        let builder = reqwest::Client::new().post("http://127.0.0.1:9/v1/messages");
+        let built = apply_headers(builder, "tok", &cfg(), "sess-1", PROMPT, &betas)
+            .build()
+            .unwrap();
+        let sent = built
+            .headers()
+            .get("anthropic-beta")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(sent.starts_with("claude-code-20250219,oauth-2025-04-20,"));
+        assert!(sent.ends_with(
+            ",dangerous-tool-use-2026-09-03,afk-mode-2026-01-31,redact-thinking-2026-02-12"
+        ));
+    }
+
+    #[test]
+    fn a_fast_mode_request_is_sent_at_standard_speed_unless_configured() {
+        let body = || {
+            json!({"model": "claude-opus-5", "speed": "fast",
+                   "messages": [{"role": "user", "content": "hi"}]})
+        };
+        let sent = |cfg: &ClaudeOAuthConfig| {
+            let Ok((payload, _, _)) = build_payload(&mut body(), cfg, "sess-1", PROMPT, false)
+            else {
+                panic!("a hand-built body must serialize");
+            };
+            serde_json::from_slice::<Value>(&payload).unwrap()
+        };
+        assert!(sent(&cfg()).get("speed").is_none());
+
+        let mut opted_in = cfg();
+        opted_in.betas.push("fast-mode-2026-02-01".into());
+        assert_eq!(sent(&opted_in)["speed"], "fast");
     }
 
     /// The previous-request map is fed by a client-chosen header on a daemon

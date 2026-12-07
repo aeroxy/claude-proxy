@@ -194,12 +194,13 @@ pub struct ClaudeOAuthConfig {
     /// entrypoint. Ignored when `entrypoint = "cli"`.
     #[serde(default = "default_agent_sdk_version")]
     pub agent_sdk_version: String,
-    /// The `anthropic-beta` header, sent **exactly** as listed on every request.
-    /// Client-supplied `anthropic-beta` values are discarded, not merged: the API
-    /// 400s on any beta it doesn't recognize, so forwarding a caller's list would
-    /// let one stray identifier fail the whole request. `oauth-2025-04-20` is
-    /// mandatory for OAuth credentials and is re-added by validation even if
-    /// removed here.
+    /// The start of the `anthropic-beta` header, sent in this order on every
+    /// request and followed by the client's own betas (deduped). A client's
+    /// `fallback-credit-*` and `fast-mode-*` betas are the exception: both can
+    /// spend beyond the subscription, so they are refused unless the exact value
+    /// is listed here, and fast mode's `speed` body field is dropped unless some
+    /// `fast-mode-*` value is. `oauth-2025-04-20` is mandatory for OAuth
+    /// credentials and is re-added by validation even if removed here.
     #[serde(default = "default_betas")]
     pub betas: Vec<String>,
     /// Model aliases applied after the prefix is stripped: client model -> real

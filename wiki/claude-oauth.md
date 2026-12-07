@@ -226,7 +226,9 @@ Python client, say).
 `context_management`, `output_config`, `thinking`, `temperature`,
 `stop_sequences`, `top_p`, `tools`, `tool_choice`, `messages`. A proxy that
 silently rewrites generation parameters is a debugging nightmare, so these move
-only when the client sends them.
+only when the client sends them. The client's own `anthropic-beta` values are
+semantic too, and spend is the one deliberate exception; see
+[Two behaviors worth knowing](#two-behaviors-worth-knowing).
 
 `[claude_oauth.inject]` is the deliberate escape hatch — raw JSON merged into the
 body, with client-supplied values always winning. Use it to experiment with
@@ -249,10 +251,13 @@ we send:       system: [ {billing}, {identity}, {"type":"text","text":"You are a
 Idempotent: a client that already sent either block (Claude Code itself, over
 MITM) keeps its own — theirs is accurate, ours is synthesized. A client that sent
 a billing block but *no* identity keeps its billing block at index 0, with the
-identity slotted in at index 1. The identity check
-matches the prefix `You are Claude Code, Anthropic's official CLI for Claude`, so
-both variants are recognized. An empty-string `system` never becomes an empty
-text block (the API rejects those).
+identity slotted in at index 1. The identity check matches two prefixes:
+`You are Claude Code, Anthropic's official CLI for Claude`, which covers both
+variants above, and `You are a Claude agent, built on Anthropic's Claude Agent
+SDK`, the Agent SDK's own wording, which Claude Code 2.1.337 lists beside them.
+A client sending any of the three gets no second identity block, and the OAuth
+gate accepts the Agent SDK wording on its own. An empty-string `system` never
+becomes an empty text block (the API rejects those).
 
 A thread continuation (`thread: {"type": "continue", …}`) gets the billing block
 but **no identity block**. Claude Code 2.1.333 opens a server-side thread on a
@@ -266,12 +271,28 @@ conversation's.
 
 ## Two behaviors worth knowing
 
-**`anthropic-beta` is a fixed list, not a union.** Anthropic 400s on any beta it
-doesn't recognize (`Unexpected value(s) … for the anthropic-beta header`), so
-forwarding a caller's list turns one stray identifier into a total failure — and
-there's no way to tell a valid unknown beta from a typo. Only `[claude_oauth]
-betas` is sent; dropped client values are named in a warning. This is also what a
-real CLI does.
+**`anthropic-beta` is the configured list plus the client's own.**
+`[claude_oauth] betas` goes first, in its order, then every beta the client sent
+(every `anthropic-beta` line, in the client's order), deduped by exact value.
+With no client header that is exactly the configured list. Client betas are
+semantic, like the body fields they pair with. Claude Code's Auto Mode sends a
+`safeguards` field with `dangerous-tool-use-2026-09-03`; while this surface sent
+a fixed list, every such turn failed with `safeguards: Extra inputs are not
+permitted`, and Claude Code then turned its server-side classifier off for the
+session. Dropping a beta never avoided a 400, it only moved it. A beta the API
+doesn't recognize does 400 (`Unexpected value(s) … for the anthropic-beta
+header`), exactly as it would for the same client talking to the API directly.
+
+The one exception is spend. A client's `fallback-credit-*` beta (API credits
+once the subscription quota runs out) or `fast-mode-*` beta (pricier fast
+output) is refused unless that exact value is in `[claude_oauth] betas`, and a
+warning names it. Fast mode needs its body field handled too: the API reads
+`speed` without the beta (an organization without fast mode answers
+`"speed": "fast"` with `Fast mode is not enabled for your organization`), so a
+non-`standard` `speed` is dropped, with a warning, unless some `fast-mode-*`
+beta is configured, and the request runs at standard speed. The prefixes are a
+denylist (`BLOCKED_CLIENT_BETA_PREFIXES` in `disguise.rs`), so a billing beta
+Anthropic adds later is forwarded until it's added there.
 
 The default is the list 2.1.333 sends on a main-loop request, in its order (the
 same on a thread's first request and on its continuations), **plus
@@ -286,7 +307,7 @@ fallback stays the calling client's choice, made with that field.
 `fallback-credit-*` stays out: it authorizes spending API credits once the
 subscription quota is exhausted, with nothing in the body asking for it, so
 sending it would make that choice for the client. Add it explicitly if you want
-it. The CLI chooses several betas per model while we send one list for every
+it; that also lets a client's identical value through. The CLI chooses several betas per model while we send one list for every
 model; `context-1m-2025-08-07` is the one that matters most, since without it a
 1M-window model is capped at 200K.
 
@@ -310,7 +331,7 @@ cli_version      = "2.1.333"       # the user-agent, and cc_version (suffix comp
 entrypoint       = "cli"           # cc_entrypoint; pairs with the identity variant + UA suffix
 agent_sdk_version = "0.3.333"      # `agent-sdk/<v>` in the user-agent, non-cli entrypoints only
 write_back       = true            # merge refreshed tokens back into the Keychain
-betas            = [ … ]           # fixed anthropic-beta list
+betas            = [ … ]           # anthropic-beta base; client betas follow
 
 [claude_oauth.model_map]           # aliases, applied after the prefix is stripped
 "claude-3-5-sonnet-latest" = "claude-sonnet-5"
@@ -354,6 +375,17 @@ curl -sk -x http://127.0.0.1:7777 https://api.anthropic.com/v1/messages \
 
 # 8. Gemini traffic isn't stolen: `gemini-cli/gemini-3.5-flash` on
 #    /v1/messages still answers from the Gemini upstream.
+
+# 9. Client betas. An unknown one is forwarded, so it comes back as the API's
+#    own 400: Unexpected value(s) `no-such-beta-2099-01-01` for the header.
+curl -s localhost:7777/v1/messages -H 'content-type: application/json' \
+  -H 'anthropic-beta: no-such-beta-2099-01-01' \
+  -d '{"model":"claude-opus-5","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}'
+#    A fast-mode request is answered at standard speed ("speed":"standard" in
+#    usage), with the refused beta and the dropped `speed` both in the log.
+curl -s localhost:7777/v1/messages -H 'content-type: application/json' \
+  -H 'anthropic-beta: fast-mode-2026-02-01' \
+  -d '{"model":"claude-opus-5","max_tokens":16,"speed":"fast","messages":[{"role":"user","content":"hi"}]}'
 ```
 
 ## Deliberately not built
