@@ -292,6 +292,20 @@ fn client_betas(headers: &HeaderMap) -> impl Iterator<Item = &str> {
         .filter_map(|v| v.to_str().ok())
 }
 
+/// The client's `anthropic-beta` lines as a short digest, for the dedup key
+/// (`proxy::dedup_key`). This surface forwards them and the body doesn't carry
+/// them, so the same body under other betas can be answered differently, or
+/// refused, and must not share a response. A digest, so whatever a client
+/// writes there can't change the key's layout. Empty when it sent none.
+pub fn dedup_betas(headers: &HeaderMap) -> String {
+    let lines: Vec<&str> = client_betas(headers).collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+    // Header values can't hold a newline, so the join can't make two lists equal.
+    disguise::hex_digest(&lines.join("\n"), 16)
+}
+
 /// Apply the header disguise to an outgoing request builder. `token` is the
 /// Bearer credential; the client's own auth headers never reach upstream.
 /// `betas` is the merged `anthropic-beta` value ([`disguise::merge_betas`]).
@@ -742,6 +756,30 @@ mod tests {
         assert!(sent.ends_with(
             ",dangerous-tool-use-2026-09-03,afk-mode-2026-01-31,redact-thinking-2026-02-12"
         ));
+    }
+
+    #[test]
+    fn dedup_betas_tell_beta_lists_apart() {
+        let digest = |lines: &[&str]| {
+            let mut headers = HeaderMap::new();
+            for line in lines {
+                headers.append("anthropic-beta", line.parse().unwrap());
+            }
+            dedup_betas(&headers)
+        };
+        assert_eq!(digest(&[]), "");
+        let known = digest(&["afk-mode-2026-01-31"]);
+        assert_eq!(known, digest(&["afk-mode-2026-01-31"]));
+        // An unknown beta must get its own 400, not a waiter's seat on a 200.
+        assert_ne!(
+            known,
+            digest(&["afk-mode-2026-01-31,no-such-beta-2099-01-01"])
+        );
+        assert_ne!(digest(&["a,b"]), digest(&["a", "b"]));
+        // Hex only, whatever the client wrote, so the key keeps its layout.
+        let spaced = digest(&["a b", "c\td"]);
+        assert_eq!(spaced.len(), 16);
+        assert!(spaced.chars().all(|c| c.is_ascii_hexdigit()));
     }
 
     #[test]

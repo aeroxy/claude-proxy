@@ -53,7 +53,7 @@ const DEFAULT_MAX_TOKENS: u64 = 32_000;
 const FINGERPRINT_SALT: &str = "59cf53e54c78";
 
 /// Lowercase hex of `seed`'s SHA-256, truncated to `len` chars.
-fn hex_digest(seed: &str, len: usize) -> String {
+pub(crate) fn hex_digest(seed: &str, len: usize) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let digest = Sha256::digest(seed.as_bytes());
     let mut out = String::with_capacity(len);

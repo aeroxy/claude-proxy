@@ -71,11 +71,13 @@ POST https://api.anthropic.com/v1/messages#mode=routed-claude
 
 `mode` is the handling path — `routed-gemini`, `routed-claude`, or `forward` (a private `DedupMode` enum in [src/proxy.rs](../src/proxy.rs); the key is only ever built by `dedup_key`). A fragment can never appear in a real request target — hyper would have percent-encoded a literal `#` — so the suffix is unambiguous.
 
+A `routed-claude` fragment also carries the client's betas when it sent any: `#mode=routed-claude&betas=<digest>`, the first 16 hex chars of a SHA-256 over its `anthropic-beta` lines (`claude_oauth::dedup_betas`). That surface forwards those values upstream after `[claude_oauth] betas`, and the body doesn't carry them, so the same body under other betas can be answered differently (`redact-thinking-*`) or refused (an unknown beta's 400), and must not share a response. A digest, so whatever a client writes in the header can't change the layout. The forward path still keys on method + URL + body: the duplicates it exists for are one client firing one request twice.
+
 The same method + URL + body can be served three different ways, and the three produce different response bytes, so an entry from one must never be replayed to another. This is **defense in depth, not a live fix**: every mode is currently selected by a pure function of the body, and the body is already in the key, so equal keys always implied equal handling. Namespacing means that property stops being load-bearing — a gate that later keys on a header or host would otherwise start cross-replaying silently.
 
 Method + URL prevent unrelated empty-body GETs to different endpoints from false-deduping against each other. Body is the discriminator for actual content — assumes that two non-empty bodies arriving in the same in-flight window represent a bug, not legitimately distinct calls (the body embeds session id, prompt, etc.).
 
-No hashing — matches the existing OAuth dedup, which uses the raw body string as map key. One extra `String` allocation per in-flight request.
+The body isn't hashed — matches the existing OAuth dedup, which uses the raw body string as map key. One extra `String` allocation per in-flight request.
 
 ## State machine
 
@@ -125,7 +127,6 @@ On the routed path the guard is owned by `RecordingBody`, so a client that disco
 - **No body size cap on the snapshot.** Consistent with the existing unbounded `resp.bytes().await` in [src/proxy.rs](../src/proxy.rs). Add a config knob later if memory pressure shows up.
 - **No generic `InFlightMap<T>` abstraction.** OAuth dedup and request dedup share shape but differ in cache, key, and value types. Duplicating ~50 lines of RAII guard boilerplate is clearer than a premature abstraction.
 - **No chunk-level multiplexing.** The *primary* streams normally on both paths (`RecordingBody` is a pass-through; see [Forwarded event streams](#forwarded-event-streams) for the forward path), but waiters get the complete body in one frame after it finishes. Genuinely streaming to a waiter would mean broadcasting chunks rather than bytes; not worth it for a duplicate the client fired by mistake.
-- **The client's `anthropic-beta` header isn't in the key.** The Claude-OAuth surface forwards the client's betas upstream after `[claude_oauth] betas`, so two byte-identical bodies in flight at once with different beta lists would share one response. The duplicates this feature exists for come from one client with one header set (Claude Code's session-title pair), so the key stays method + URL + body rather than changing its pinned layout for a case nobody has seen.
 - **No dedup on the routed Gemini `/v1beta` surface.** Identical hole, identical one-line fix (`record_for_dedup` drops straight in), but no client has been observed double-firing there. Wire it up if opencode ever shows the pattern.
 
 ## Validation

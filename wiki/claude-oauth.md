@@ -108,7 +108,10 @@ would otherwise shadow this surface entirely.
 **Dedup.** Both transports register in `REQUEST_PROMISES` themselves, exactly
 like the routed Gemini-Anthropic path and for the same reason: the early return
 jumps over the shared dedup block, and Claude Code fires byte-identical
-concurrent `/v1/messages` requests. See [request-dedup.md](request-dedup.md).
+concurrent `/v1/messages` requests. The key also carries a digest of the
+client's `anthropic-beta` lines: this surface forwards them, so the same body
+sent with other betas gets its own upstream call. See
+[request-dedup.md](request-dedup.md).
 
 The key is built from the **client's** body, before the disguise — consistent
 with the rest of the proxy, which also keys on the pre-compression body. The

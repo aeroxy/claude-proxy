@@ -159,20 +159,22 @@ async fn record_for_dedup(
 ///
 /// Private to this module; the dedup key is built only by [`dedup_key`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum DedupMode {
+enum DedupMode<'a> {
     /// Served by the Anthropic surface, translated to a Gemini provider upstream.
     RoutedGemini,
     /// Served by the Claude subscription passthrough (real Anthropic API).
-    RoutedClaude,
+    /// `betas` is [`crate::claude_oauth::dedup_betas`]: that surface forwards
+    /// the client's `anthropic-beta` values, which the body doesn't carry.
+    RoutedClaude { betas: &'a str },
     /// Forwarded upstream unchanged.
     Forward,
 }
 
-impl DedupMode {
+impl DedupMode<'_> {
     fn tag(self) -> &'static str {
         match self {
             Self::RoutedGemini => "routed-gemini",
-            Self::RoutedClaude => "routed-claude",
+            Self::RoutedClaude { .. } => "routed-claude",
             Self::Forward => "forward",
         }
     }
@@ -188,9 +190,15 @@ impl DedupMode {
 /// URL field as a `#mode=` fragment rather than becoming a third field: a
 /// fragment can never appear in a real request target (hyper would have
 /// percent-encoded a literal `#`), so the suffix is unambiguous and the field
-/// count is unchanged.
+/// count is unchanged. A routed-Claude fragment also carries `&betas=<digest>`
+/// when the client sent any: the same body under other betas can be answered
+/// differently there, so it must not share a response.
 fn dedup_key(mode: DedupMode, method: &Method, url: &str, body: &str) -> String {
-    format!("{} {}#mode={}\n{}", method, url, mode.tag(), body)
+    let betas = match mode {
+        DedupMode::RoutedClaude { betas } if !betas.is_empty() => format!("&betas={betas}"),
+        _ => String::new(),
+    };
+    format!("{} {}#mode={}{}\n{}", method, url, mode.tag(), betas, body)
 }
 
 /// Which surface serves an origin-mode `/v1/chat/completions` request.
@@ -693,9 +701,11 @@ async fn handle_request(
             // the Anthropic gate in `handle_intercepted_request`). This branch
             // has no upstream-forward fallback, so dedup only exists here. The
             // routing decision above feeds the key's mode, so the two surfaces
-            // that share this path never share an in-flight entry.
+            // that share this path never share an in-flight entry, and the
+            // Claude-OAuth one also keys on the client's betas, which it forwards.
+            let betas = crate::claude_oauth::dedup_betas(&parts.headers);
             let mode = if claude_cfg.is_some() {
-                DedupMode::RoutedClaude
+                DedupMode::RoutedClaude { betas: &betas }
             } else {
                 DedupMode::RoutedGemini
             };
@@ -1108,9 +1118,11 @@ async fn handle_intercepted_request(
         // Same dedup contract as the routed-Gemini arm above: this early return
         // jumps over the shared dedup block, and the key is the pre-disguise body
         // the client sent, in the same `mode method url\nbody` shape — under this
-        // surface's own mode, so it shares no entry with the other two.
+        // surface's own mode, so it shares no entry with the other two, and with
+        // the client's betas, which this surface forwards.
+        let betas = crate::claude_oauth::dedup_betas(&parts.headers);
         let dedup_key = dedup_key(
-            DedupMode::RoutedClaude,
+            DedupMode::RoutedClaude { betas: &betas },
             &parts.method,
             &url,
             &String::from_utf8_lossy(&body_bytes),
@@ -1515,10 +1527,33 @@ mod tests {
         let key = |mode| dedup_key(mode, &Method::POST, URL, "body");
         let forward = key(DedupMode::Forward);
         let gemini = key(DedupMode::RoutedGemini);
-        let claude = key(DedupMode::RoutedClaude);
+        let claude = key(DedupMode::RoutedClaude { betas: "" });
         assert_ne!(forward, gemini);
         assert_ne!(gemini, claude);
         assert_ne!(forward, claude);
+    }
+
+    /// The Claude-OAuth surface forwards the client's `anthropic-beta` values,
+    /// which the body doesn't carry, so the same body under other betas gets
+    /// its own entry, inside the same two-field layout.
+    #[test]
+    fn a_claude_key_carries_the_client_betas() {
+        let key = |betas| {
+            dedup_key(
+                DedupMode::RoutedClaude { betas },
+                &Method::POST,
+                URL,
+                "body",
+            )
+        };
+        assert_eq!(key("0123456789abcdef"), key("0123456789abcdef"));
+        assert_ne!(key("0123456789abcdef"), key("fedcba9876543210"));
+        assert_ne!(key(""), key("0123456789abcdef"));
+        assert_eq!(key(""), format!("POST {URL}#mode=routed-claude\nbody"));
+        assert_eq!(
+            key("0123456789abcdef"),
+            format!("POST {URL}#mode=routed-claude&betas=0123456789abcdef\nbody")
+        );
     }
 
     #[test]
