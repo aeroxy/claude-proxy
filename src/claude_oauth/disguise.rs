@@ -23,7 +23,7 @@
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
-use crate::config::ClaudeOAuthConfig;
+use crate::config::{ClaudeOAuthConfig, MANDATORY_BETA};
 
 /// System block 0 of a real CLI request: HTTP-header-shaped client attribution,
 /// carried in the prompt rather than in a header.
@@ -496,6 +496,24 @@ pub fn resolve_model(model_full: &str, cfg: &ClaudeOAuthConfig) -> String {
 /// it's added here.
 const BLOCKED_CLIENT_BETA_PREFIXES: &[&str] = &["fallback-credit-", "fast-mode-"];
 
+/// If `beta` ends with `-YYYY-MM-DD`, the stem before that date
+/// (`server-side-fallback-2026-07-01` -> `server-side-fallback`). Sliced with
+/// `str::get`: the betas come from TOML and from clients, and a byte offset
+/// inside a multi-byte character would make `split_at` panic.
+fn dated_beta_stem(beta: &str) -> Option<&str> {
+    let split = beta.len().checked_sub(11)?;
+    let stem = beta.get(..split).filter(|s| !s.is_empty())?;
+    let date = beta.get(split..)?.as_bytes();
+    let digits = |r: std::ops::Range<usize>| date[r].iter().all(u8::is_ascii_digit);
+    let dated = date[0] == b'-'
+        && digits(1..5)
+        && date[5] == b'-'
+        && digits(6..8)
+        && date[8] == b'-'
+        && digits(9..11);
+    dated.then_some(stem)
+}
+
 /// The `anthropic-beta` header: `[claude_oauth] betas` in order, then the
 /// client's own values in the client's order, deduped exactly. Returns the
 /// header and the client betas refused under [`BLOCKED_CLIENT_BETA_PREFIXES`],
@@ -509,25 +527,60 @@ const BLOCKED_CLIENT_BETA_PREFIXES: &[&str] = &["fallback-credit-", "fast-mode-"
 /// avoided a 400, it only moved it. A beta the API doesn't recognize still 400s
 /// (`Unexpected value(s) … for the anthropic-beta header`), as it would for the
 /// same client talking to the API directly.
+///
+/// A configured beta ending in `-YYYY-MM-DD` gives way, in its own position, to
+/// the client's beta of the same stem when the client named that stem but not
+/// this value. Some stems are exclusive versions of one feature:
+/// `message-threads-2026-08-12` with `message-threads-2026-12-01` is a 400
+/// (`Cannot use both …`) although the API doesn't know `-12-01` (alone it's
+/// `Unexpected value(s)`), so the check is on the stem, and a client on a real
+/// newer date would fail every request. Others are separate features, and the
+/// name can't tell which: Claude
+/// Code 2.1.337 registers `server-side-fallback-2026-06-01` and `-07-01` as two
+/// betas, and the API takes both in one header. So the client decides for any
+/// stem it names, and its own betas are never replaced or collapsed.
+/// [`MANDATORY_BETA`] never gives way.
 pub fn merge_betas<'a>(
     cfg: &'a ClaudeOAuthConfig,
     client: impl Iterator<Item = &'a str>,
 ) -> (String, Vec<String>) {
-    let mut out: Vec<&str> = Vec::new();
+    let configured: Vec<&str> = cfg
+        .betas
+        .iter()
+        .map(|b| b.trim())
+        .filter(|b| !b.is_empty())
+        .collect();
+    let mut requested: Vec<&str> = Vec::new();
     let mut refused: Vec<String> = Vec::new();
-    let configured = cfg.betas.iter().map(|b| (false, b.trim()));
-    let requested = client.flat_map(|v| v.split(',')).map(|b| (true, b.trim()));
-    for (from_client, beta) in configured.chain(requested) {
-        if beta.is_empty() || out.contains(&beta) || refused.iter().any(|r| r == beta) {
+    for beta in client.flat_map(|v| v.split(',')).map(str::trim) {
+        if beta.is_empty() || requested.contains(&beta) || refused.iter().any(|r| r == beta) {
             continue;
         }
-        if from_client
-            && BLOCKED_CLIENT_BETA_PREFIXES
-                .iter()
-                .any(|p| beta.starts_with(p))
-        {
+        let billing = BLOCKED_CLIENT_BETA_PREFIXES
+            .iter()
+            .any(|p| beta.starts_with(p));
+        if billing && !configured.contains(&beta) {
             refused.push(beta.to_string());
         } else {
+            requested.push(beta);
+        }
+    }
+    let mut out: Vec<&str> = Vec::new();
+    for &beta in &configured {
+        let theirs = match dated_beta_stem(beta) {
+            Some(stem) if beta != MANDATORY_BETA && !requested.contains(&beta) => requested
+                .iter()
+                .copied()
+                .find(|r| dated_beta_stem(r) == Some(stem)),
+            _ => None,
+        };
+        let beta = theirs.unwrap_or(beta);
+        if !out.contains(&beta) {
+            out.push(beta);
+        }
+    }
+    for beta in requested {
+        if !out.contains(&beta) {
             out.push(beta);
         }
     }
@@ -1030,6 +1083,86 @@ mod tests {
         assert_eq!(header.matches("fallback-credit-").count(), 1);
         assert!(header.ends_with(",fallback-credit-2026-06-01"));
         assert_eq!(refused, ["fallback-credit-2026-09-01"]);
+    }
+
+    #[test]
+    fn a_configured_beta_gives_way_to_the_clients_version_of_it() {
+        // `message-threads-2026-08-12` with `-12-01` is the API's 400 `Cannot use
+        // both …`, checked on the stem, so a client's other date takes the
+        // configured one's place.
+        let defaults = cfg().betas.join(",");
+        let threads = defaults.replace("message-threads-2026-08-12", "message-threads-2026-12-01");
+        assert_eq!(merged(&cfg(), Some("message-threads-2026-12-01")).0, threads);
+        let fallback = defaults.replace(
+            "server-side-fallback-2026-07-01",
+            "server-side-fallback-2026-06-01",
+        );
+        assert_eq!(
+            merged(&cfg(), Some("server-side-fallback-2026-06-01")).0,
+            fallback
+        );
+        // OAuth credentials are refused without `oauth-2025-04-20`, so a client's
+        // other date of it is only appended.
+        assert_eq!(
+            merged(&cfg(), Some("oauth-2026-01-01")).0,
+            format!("{defaults},oauth-2026-01-01")
+        );
+    }
+
+    #[test]
+    fn the_clients_own_betas_are_never_collapsed() {
+        let then = |extra: &str| format!("{},{extra}", cfg().betas.join(","));
+        // Two features, not two versions of one: Claude Code 2.1.337 registers
+        // `server-side-fallback-2026-06-01` and `-07-01` separately, and the API
+        // takes both in one header.
+        for client in [
+            "server-side-fallback-2026-06-01,server-side-fallback-2026-07-01",
+            "server-side-fallback-2026-07-01,server-side-fallback-2026-06-01",
+        ] {
+            assert_eq!(
+                merged(&cfg(), Some(client)).0,
+                then("server-side-fallback-2026-06-01")
+            );
+        }
+        // The same shape, where `safeguards` needs the one a collapse could drop.
+        let tool_use = "dangerous-tool-use-2026-10-15,dangerous-tool-use-2026-09-03";
+        assert_eq!(merged(&cfg(), Some(tool_use)).0, then(tool_use));
+        // An exclusive pair the client sent itself still reaches the API, whose
+        // own 400 is what the client would get calling it directly.
+        let threads = "message-threads-2026-08-12,message-threads-2026-12-01";
+        assert_eq!(
+            merged(&cfg(), Some(threads)).0,
+            then("message-threads-2026-12-01")
+        );
+    }
+
+    #[test]
+    fn a_billing_beta_never_takes_a_configured_ones_place() {
+        // A refused value isn't sent, so it can't push out the operator's choice.
+        let mut c = cfg();
+        c.betas.push("fallback-credit-2026-06-01".into());
+        let (header, refused) = merged(&c, Some("fallback-credit-2026-09-01"));
+        assert_eq!(header, c.betas.join(","));
+        assert_eq!(refused, ["fallback-credit-2026-09-01"]);
+    }
+
+    #[test]
+    fn a_stem_must_match_exactly() {
+        // `mid-conversation-system` isn't `mid-conversation-system-clear-at`, and a
+        // value with anything after its date has no stem.
+        let client = "mid-conversation-system-2026-04-07,evaluate-safeguards-2026-11-21-grffcm";
+        assert_eq!(
+            merged(&cfg(), Some(client)).0,
+            format!("{},{client}", cfg().betas.join(","))
+        );
+        assert_eq!(
+            dated_beta_stem("server-side-fallback-2026-07-01"),
+            Some("server-side-fallback")
+        );
+        assert_eq!(dated_beta_stem("claude-code-20250219"), None);
+        assert_eq!(dated_beta_stem("-2026-07-01"), None);
+        // The date's first byte would fall inside `é`, where `split_at` panics.
+        assert_eq!(dated_beta_stem("é2026-07-01"), None);
     }
 
     #[test]

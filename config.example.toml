@@ -99,7 +99,9 @@ write_back = true
 
 # The start of the `anthropic-beta` header, sent in this order on every request
 # and followed by the client's own betas (deduped). A beta the API doesn't
-# recognize gets the API's own 400, as it would sent direct. The default carries
+# recognize gets the API's own 400, as it would sent direct. A value here ending
+# in `-YYYY-MM-DD` gives way to the client's date of the same stem, since the
+# API refuses two `message-threads-*` dates in one header. The default carries
 # `server-side-fallback-2026-07-01`, without which a client's `fallbacks` field
 # is rejected; the beta alone falls back to nothing. Spend is the operator's
 # call: a client's `fallback-credit-*` (API credits once the subscription quota

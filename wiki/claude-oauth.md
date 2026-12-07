@@ -286,6 +286,19 @@ session. Dropping a beta never avoided a 400, it only moved it. A beta the API
 doesn't recognize does 400 (`Unexpected value(s) … for the anthropic-beta
 header`), exactly as it would for the same client talking to the API directly.
 
+A configured beta ending in `-YYYY-MM-DD` gives way, in its own position, to the
+client's beta of the same stem when the client named that stem but not that
+value. Some stems are exclusive versions of one feature:
+`message-threads-2026-08-12` with `message-threads-2026-12-01` is a 400 (`Cannot
+use both … headers simultaneously`), although `-12-01` alone is `Unexpected
+value(s)`: the API checks the stem before the value, so without the rule a
+client on a real newer date would fail every request against the default. Others
+are separate features, and the name can't tell which: Claude Code 2.1.337
+registers `server-side-fallback-2026-06-01` and `-07-01` as two betas, and the
+API takes both in one header (all measured 2026-12-08). So the client decides
+for any stem it names, and its own betas are never replaced or collapsed.
+`oauth-2025-04-20` never gives way: OAuth credentials are refused without it.
+
 The one exception is spend. A client's `fallback-credit-*` beta (API credits
 once the subscription quota runs out) or `fast-mode-*` beta (pricier fast
 output) is refused unless that exact value is in `[claude_oauth] betas`, and a
@@ -385,6 +398,13 @@ curl -sk -x http://127.0.0.1:7777 https://api.anthropic.com/v1/messages \
 #    own 400: Unexpected value(s) `no-such-beta-2099-01-01` for the header.
 curl -s localhost:7777/v1/messages -H 'content-type: application/json' \
   -H 'anthropic-beta: no-such-beta-2099-01-01' \
+  -d '{"model":"claude-opus-5","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}'
+#    A client's date of a configured beta takes the configured one's place:
+#    this answers 200, the default's `-07-01` replaced by `-06-01`. (A made-up
+#    `message-threads-2026-12-01` comes back `Unexpected value(s)` alone, where
+#    sent beside the default it was `Cannot use both … headers simultaneously`.)
+curl -s localhost:7777/v1/messages -H 'content-type: application/json' \
+  -H 'anthropic-beta: server-side-fallback-2026-06-01' \
   -d '{"model":"claude-opus-5","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}'
 #    A fast-mode request is answered at standard speed ("speed":"standard" in
 #    usage), with the refused beta and the dropped `speed` both in the log.

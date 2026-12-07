@@ -195,7 +195,9 @@ pub struct ClaudeOAuthConfig {
     #[serde(default = "default_agent_sdk_version")]
     pub agent_sdk_version: String,
     /// The start of the `anthropic-beta` header, sent in this order on every
-    /// request and followed by the client's own betas (deduped). A client's
+    /// request and followed by the client's own betas (deduped). A value ending
+    /// in `-YYYY-MM-DD` gives way, in its place, to the client's date of the same
+    /// stem, since some dates exclude each other. A client's
     /// `fallback-credit-*` and `fast-mode-*` betas are the exception: both can
     /// spend beyond the subscription, so they are refused unless the exact value
     /// is listed here, and fast mode's `speed` body field is dropped unless some
@@ -663,7 +665,6 @@ fn validate_claude_oauth(cfg: &mut ClaudeOAuthConfig) {
             cfg.prefix
         );
     }
-    const MANDATORY_BETA: &str = "oauth-2025-04-20";
     if !cfg.betas.iter().any(|b| b == MANDATORY_BETA) {
         warn!(
             "[claude_oauth] `betas` is missing `{}`, which OAuth credentials require; re-adding it",
@@ -698,6 +699,11 @@ fn validate_claude_oauth(cfg: &mut ClaudeOAuthConfig) {
 /// Body fields `claude_oauth::build_payload` owns. `[claude_oauth.inject]` may
 /// not set them — see [`validate_claude_oauth`].
 const RESERVED_INJECT_KEYS: &[&str] = &["model", "messages", "system", "metadata", "stream"];
+
+/// The beta OAuth credentials can't be used without: validation re-adds it to
+/// `[claude_oauth] betas`, and `merge_betas` never lets a client's other date of
+/// it take its place.
+pub const MANDATORY_BETA: &str = "oauth-2025-04-20";
 
 fn validate_compress(config: &crate::compress::CompressConfig) {
     for (name, provider) in &config.providers {
