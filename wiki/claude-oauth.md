@@ -290,7 +290,9 @@ warning names it. Fast mode needs its body field handled too: the API reads
 `speed` without the beta (an organization without fast mode answers
 `"speed": "fast"` with `Fast mode is not enabled for your organization`), so a
 non-`standard` `speed` is dropped, with a warning, unless some `fast-mode-*`
-beta is configured, and the request runs at standard speed. The prefixes are a
+beta is configured, and the request runs at standard speed. That check runs on
+the final body, after `[claude_oauth.inject]`, so an injected `speed` can't opt
+in on its own: the beta is the one switch. The prefixes are a
 denylist (`BLOCKED_CLIENT_BETA_PREFIXES` in `disguise.rs`), so a billing beta
 Anthropic adds later is forwarded until it's added there.
 

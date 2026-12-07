@@ -244,6 +244,11 @@ fn build_payload(
         return Ok((serialize_payload(req)?, false, model));
     }
 
+    disguise::normalize_system(req, cfg, prompt_id, prev_req.as_deref());
+    disguise::apply_metadata(req, session, creds::account_uuid().as_deref());
+    disguise::apply_cosmetic_fields(req);
+    disguise::apply_inject(req, cfg);
+    // After the injections, so an injected `speed` meets the same rule.
     if let Some(speed) = disguise::strip_fast_mode(req, cfg) {
         warn!(
             "claude-oauth: dropped `speed: {}` from the body: fast mode bills beyond the \
@@ -252,10 +257,6 @@ fn build_payload(
             speed
         );
     }
-    disguise::normalize_system(req, cfg, prompt_id, prev_req.as_deref());
-    disguise::apply_metadata(req, session, creds::account_uuid().as_deref());
-    disguise::apply_cosmetic_fields(req);
-    disguise::apply_inject(req, cfg);
     if disguise::ensure_max_tokens(req) {
         info!(
             "claude-oauth: client sent no max_tokens; substituting a default for {}",
@@ -745,22 +746,31 @@ mod tests {
 
     #[test]
     fn a_fast_mode_request_is_sent_at_standard_speed_unless_configured() {
-        let body = || {
-            json!({"model": "claude-opus-5", "speed": "fast",
-                   "messages": [{"role": "user", "content": "hi"}]})
-        };
-        let sent = |cfg: &ClaudeOAuthConfig| {
-            let Ok((payload, _, _)) = build_payload(&mut body(), cfg, "sess-1", PROMPT, false)
+        // `speed` as the client sent it, `None` for a body without one.
+        let sent = |speed: Option<&str>, cfg: &ClaudeOAuthConfig| {
+            let mut body = json!({"model": "claude-opus-5",
+                                  "messages": [{"role": "user", "content": "hi"}]});
+            if let Some(speed) = speed {
+                body["speed"] = json!(speed);
+            }
+            let Ok((payload, _, _)) = build_payload(&mut body, cfg, "sess-1", PROMPT, false)
             else {
                 panic!("a hand-built body must serialize");
             };
             serde_json::from_slice::<Value>(&payload).unwrap()
         };
-        assert!(sent(&cfg()).get("speed").is_none());
+        assert!(sent(Some("fast"), &cfg()).get("speed").is_none());
+
+        // The check runs after `[claude_oauth.inject]`, so an injected `speed`
+        // can't bring the client's back or opt in on its own.
+        let mut injected = cfg();
+        injected.inject.insert("speed".into(), json!("fast"));
+        assert!(sent(Some("fast"), &injected).get("speed").is_none());
+        assert!(sent(None, &injected).get("speed").is_none());
 
         let mut opted_in = cfg();
         opted_in.betas.push("fast-mode-2026-02-01".into());
-        assert_eq!(sent(&opted_in)["speed"], "fast");
+        assert_eq!(sent(Some("fast"), &opted_in)["speed"], "fast");
     }
 
     /// The previous-request map is fed by a client-chosen header on a daemon

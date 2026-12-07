@@ -542,7 +542,8 @@ pub fn merge_betas<'a>(
 /// `"speed": "fast"` with `Fast mode is not enabled for your organization`, not
 /// with `Extra inputs are not permitted`), so the field is what asks for the
 /// faster, pricier output. Without it the request runs at standard speed rather
-/// than failing or spending.
+/// than failing or spending. The caller runs this after `[claude_oauth.inject]`,
+/// so an injected `speed` is held to the same rule: the beta is the one opt-in.
 pub fn strip_fast_mode(req: &mut Value, cfg: &ClaudeOAuthConfig) -> Option<Value> {
     if cfg.betas.iter().any(|b| b.trim().starts_with("fast-mode-")) {
         return None;
