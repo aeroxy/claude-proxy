@@ -25,6 +25,7 @@
 pub mod creds;
 pub mod disguise;
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 
@@ -284,12 +285,15 @@ fn serialize_payload(req: &Value) -> Result<Vec<u8>, Response<ProxyBody>> {
 }
 
 /// Every `anthropic-beta` value the client sent. Repeated header lines are one
-/// comma-separated list, so all of them count, not just the first.
-fn client_betas(headers: &HeaderMap) -> impl Iterator<Item = &str> {
+/// comma-separated list, so all of them count, not just the first. A line with a
+/// byte outside ASCII is decoded lossily, not skipped: skipping would drop every
+/// beta on it and serve a request the API refuses direct.
+fn client_betas(headers: &HeaderMap) -> Vec<Cow<'_, str>> {
     headers
         .get_all("anthropic-beta")
         .iter()
-        .filter_map(|v| v.to_str().ok())
+        .map(|v| String::from_utf8_lossy(v.as_bytes()))
+        .collect()
 }
 
 /// The client's `anthropic-beta` lines as a short digest, for the dedup key
@@ -298,7 +302,7 @@ fn client_betas(headers: &HeaderMap) -> impl Iterator<Item = &str> {
 /// refused, and must not share a response. A digest, so whatever a client
 /// writes there can't change the key's layout. Empty when it sent none.
 pub fn dedup_betas(headers: &HeaderMap) -> String {
-    let lines: Vec<&str> = client_betas(headers).collect();
+    let lines = client_betas(headers);
     if lines.is_empty() {
         return String::new();
     }
@@ -409,7 +413,8 @@ async fn handle(
     );
 
     // Merged once, outside `send`, which runs twice on the 401 retry.
-    let (betas, refused) = disguise::merge_betas(cfg, client_betas(client_headers));
+    let lines = client_betas(client_headers);
+    let (betas, refused) = disguise::merge_betas(cfg, lines.iter().map(|l| l.as_ref()));
     if !refused.is_empty() {
         warn!(
             "claude-oauth: not forwarding client beta(s) [{}]: they can spend beyond the \
@@ -739,7 +744,8 @@ mod tests {
         ] {
             headers.append("anthropic-beta", line.parse().unwrap());
         }
-        let (betas, refused) = disguise::merge_betas(&cfg(), client_betas(&headers));
+        let lines = client_betas(&headers);
+        let (betas, refused) = disguise::merge_betas(&cfg(), lines.iter().map(|l| l.as_ref()));
         assert_eq!(refused, ["fast-mode-2026-02-01"]);
 
         let builder = reqwest::Client::new().post("http://127.0.0.1:9/v1/messages");
@@ -756,6 +762,33 @@ mod tests {
         assert!(sent.ends_with(
             ",dangerous-tool-use-2026-09-03,afk-mode-2026-01-31,redact-thinking-2026-02-12"
         ));
+    }
+
+    #[test]
+    fn a_beta_line_outside_ascii_still_reaches_upstream() {
+        // `to_str` refuses any byte outside ASCII. Skipping the line would drop
+        // the valid beta beside it and serve a request the API refuses direct.
+        let mut headers = HeaderMap::new();
+        headers.append(
+            "anthropic-beta",
+            hyper::header::HeaderValue::from_bytes(b"afk-mode-2026-01-31,caf\xe9").unwrap(),
+        );
+        let lines = client_betas(&headers);
+        let (betas, _) = disguise::merge_betas(&cfg(), lines.iter().map(|l| l.as_ref()));
+        assert!(
+            betas.ends_with(",afk-mode-2026-01-31,caf\u{FFFD}"),
+            "{betas}"
+        );
+
+        let builder = reqwest::Client::new().post("http://127.0.0.1:9/v1/messages");
+        let built = apply_headers(builder, "tok", &cfg(), "sess-1", PROMPT, &betas)
+            .build()
+            .unwrap();
+        assert_eq!(
+            built.headers()["anthropic-beta"].as_bytes(),
+            betas.as_bytes()
+        );
+        assert_ne!(dedup_betas(&headers), "");
     }
 
     #[test]
