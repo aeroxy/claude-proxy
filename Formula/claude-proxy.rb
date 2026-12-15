@@ -1,19 +1,19 @@
 class ClaudeProxy < Formula
   desc "Local HTTPS MITM proxy, API translator, and aggregator for Claude, Gemini, and OpenAI clients"
   homepage "https://github.com/aeroxy/claude-proxy"
-  version "1.6.3"
+  version "1.7.0"
 
   on_macos do
     if Hardware::CPU.arm?
-      url "https://github.com/aeroxy/claude-proxy/releases/download/1.6.3/claude-proxy-macos-arm64.zip"
-      sha256 "6882b2aafe4e634a7e6d22c04ebf238ffd12ca9930bdb8be0c6a94875c27a97e"
+      url "https://github.com/aeroxy/claude-proxy/releases/download/1.7.0/claude-proxy-macos-arm64.zip"
+      sha256 "09c439bc6185ff1767df1d2b5a63051ca9c874dc666de8026d6c8db19357a37f"
     end
   end
 
   on_linux do
     if Hardware::CPU.intel?
-      url "https://github.com/aeroxy/claude-proxy/releases/download/1.6.3/claude-proxy-linux-x86_64.zip"
-      sha256 "3a35e8209494f62a342c4e8aeedfbfbdca8fdb357e341a24a9bd939a129fcc16"
+      url "https://github.com/aeroxy/claude-proxy/releases/download/1.7.0/claude-proxy-linux-x86_64.zip"
+      sha256 "85e51c572a9f56ea455452901d3b79ad222c4781b161dca4ba5d71a4189c8bd4"
     end
   end
 
