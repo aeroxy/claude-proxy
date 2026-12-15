@@ -85,20 +85,23 @@ pub fn start(config_path: Option<PathBuf>, port: Option<u16>) -> anyhow::Result<
     );
 
     let result = (|| -> anyhow::Result<()> {
-        let ca = certs::get_or_create_ca(&cfg)?;
         let rt = tokio::runtime::Runtime::new()?;
+        let terminated = {
+            let _in_runtime = rt.enter();
+            termination_signal()
+        };
+        let ca = certs::get_or_create_ca(&cfg)?;
         rt.block_on(async {
             tokio::select! {
                 r = proxy::run_proxy_with_listener(listener, ca, cfg) => r,
-                sig = termination_signal() => {
+                sig = terminated => {
                     info!("Received {sig}; shutting down");
                     Ok(())
                 }
             }
         })
     })();
-    // A SIGKILL (or a jetsam kill) can't be caught, so a log that stops with no
-    // line here means the process was killed that way.
+    // A signal that can't be caught (SIGKILL, a jetsam kill) leaves no line here.
     info!("Daemon exiting");
 
     // `restart` may have already started the next daemon, whose pid is there now.
@@ -110,19 +113,22 @@ pub fn start(config_path: Option<PathBuf>, port: Option<u16>) -> anyhow::Result<
 }
 
 /// Resolves with the name of the first catchable termination signal. Without
-/// this the default action kills the daemon before it can log anything.
-async fn termination_signal() -> &'static str {
+/// this the default action kills the daemon before it can log anything. Catches
+/// them from the call on, not from the first poll.
+fn termination_signal() -> impl std::future::Future<Output = &'static str> {
     use tokio::signal::unix::{signal, SignalKind};
 
     let mut term = signal(SignalKind::terminate()).expect("install SIGTERM handler");
     let mut int = signal(SignalKind::interrupt()).expect("install SIGINT handler");
     let mut hup = signal(SignalKind::hangup()).expect("install SIGHUP handler");
     let mut quit = signal(SignalKind::quit()).expect("install SIGQUIT handler");
-    tokio::select! {
-        _ = term.recv() => "SIGTERM",
-        _ = int.recv() => "SIGINT",
-        _ = hup.recv() => "SIGHUP",
-        _ = quit.recv() => "SIGQUIT",
+    async move {
+        tokio::select! {
+            _ = term.recv() => "SIGTERM",
+            _ = int.recv() => "SIGINT",
+            _ = hup.recv() => "SIGHUP",
+            _ = quit.recv() => "SIGQUIT",
+        }
     }
 }
 
