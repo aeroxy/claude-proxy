@@ -101,7 +101,11 @@ pub fn start(config_path: Option<PathBuf>, port: Option<u16>) -> anyhow::Result<
     // line here means the process was killed that way.
     info!("Daemon exiting");
 
-    let _ = fs::remove_file(&pid_path);
+    // `restart` may have already started the next daemon, whose pid is there now.
+    let own_pid = std::process::id().to_string();
+    if fs::read_to_string(&pid_path).is_ok_and(|pid| pid.trim() == own_pid) {
+        let _ = fs::remove_file(&pid_path);
+    }
     result
 }
 
