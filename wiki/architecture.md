@@ -23,7 +23,7 @@ The application is structured into four primary modules:
 - **Exception, `no_mitm_hosts`**: a `CONNECT` whose host matches an entry (`*`/`?` wildcards, as in Map Local) skips all of the above. `proxy::relay_tunnel` dials the host directly (not through `upstream_proxy`) and copies bytes both ways, so the client's TLS session runs end to end with the real server and nothing in section 2 applies to it.
 
 ### 2. Request Routing & Interception Logic
-Within `handle_intercepted_request`, traffic is evaluated in this order: **Map Local → Gemini → Anthropic → Claude-OAuth → Google OAuth caching → Vertex AI heat-up → request dedup → upstream forward.** A hit at any stage short-circuits the rest. The API-surface stages are gated by host and by the body's `model` — see [gemini-providers.md](gemini-providers.md) and [claude-oauth.md](claude-oauth.md); the stages below them are the `interceptors.rs` rules documented here.
+Within `handle_intercepted_request`, traffic is evaluated in this order: **Map Local → WebSocket tunnel → Gemini → Anthropic → Claude-OAuth → Google OAuth caching → Vertex AI heat-up → request dedup → upstream forward.** A hit at any stage short-circuits the rest. The API-surface stages are gated by host and by the body's `model` — see [gemini-providers.md](gemini-providers.md) and [claude-oauth.md](claude-oauth.md); the stages below them are the `interceptors.rs` rules documented here.
 
 The plain-HTTP (origin) branch of `handle_request` runs **Map Local → Gemini → (Claude-OAuth → Anthropic) → OpenAI**. Note the inverted pair: inside the `/v1/messages` block Claude-OAuth is checked *before* `gemini::anthropic::try_handle`, because that handler serves every `/v1/messages` POST (404-ing an unroutable model) rather than declining, and would otherwise shadow the Claude-OAuth surface entirely. Don't reorder it.
 
@@ -33,6 +33,11 @@ Around that branch the listener adds CORS (`cors.rs`), so browser pages on any o
 - **Trigger**: any `[[map_local]]` rule in `config.toml` whose URL pattern (fnmatch-style wildcards) and optional method match the request.
 - **Effect**: returns a fixed response (inline `body`, local `file`, or empty) and bypasses every later interceptor — including upstream forwarding. Also runs in the plain-HTTP branch of `handle_request`; that's the only reason non-CONNECT is accepted at all.
 - **Detail**: see [map-local.md](map-local.md) — config schema, wildcard semantics, specificity tiebreaker, Content-Type defaulting matrix, error envelope, and the canonical verification cases.
+
+#### A2. WebSocket tunnel
+- **Trigger**: a WebSocket opening handshake (`Connection: upgrade` + `Upgrade: websocket`, matched as tokens), e.g. Claude Code's voice dictation at `wss://api.anthropic.com/api/ws/speech_to_text/voice_stream`.
+- **Logic (`tunnel_websocket`)**: the handshake is replayed upstream on a dedicated `http1_only()` client (an upgrade can't ride h2, which the forwarding client would negotiate), through `upstream_proxy` like any forward. On `101` the client gets the server's handshake headers and the two connections are joined with `copy_bidirectional`; frames are never parsed. Any other status (a 401, a 426) is returned to the client as the server sent it.
+- **Placement**: after Map Local, before dedup. Dedup would replay a buffered `101` to a second client with no connection behind it.
 
 #### B. Google OAuth Token Caching
 - **Trigger**: `POST https://oauth2.googleapis.com/token`

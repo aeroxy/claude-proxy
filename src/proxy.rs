@@ -414,14 +414,13 @@ pub async fn run_proxy_with_listener(
     info!("Proxy listening on http://{}", local_addr);
 
     let ca = Arc::new(ca);
-    let mut reqwest_builder = Client::builder().danger_accept_invalid_certs(true); // Always accept invalid certs as requested
-
     if let Some(proxy_url) = &config.upstream_proxy {
         info!("Using upstream proxy: {}", proxy_url);
-        let proxy = reqwest::Proxy::all(proxy_url)?;
-        reqwest_builder = reqwest_builder.proxy(proxy);
     }
-    let client = Arc::new(reqwest_builder.build()?);
+    let client = Arc::new(upstream_client_builder(&config)?.build()?);
+    // A WebSocket handshake needs HTTP/1.1: an upgrade can't ride an h2 stream,
+    // and the forwarding client offers h2 to every server that speaks it.
+    let ws_client = Arc::new(upstream_client_builder(&config)?.http1_only().build()?);
     let map_local = Arc::new(config.map_local.clone());
     if !map_local.is_empty() {
         info!("Loaded {} Map Local rule(s)", map_local.len());
@@ -537,6 +536,7 @@ pub async fn run_proxy_with_listener(
         let (stream, _) = listener.accept().await?;
         let ca = Arc::clone(&ca);
         let client = Arc::clone(&client);
+        let ws_client = Arc::clone(&ws_client);
         let map_local = Arc::clone(&map_local);
         let no_mitm_hosts = Arc::clone(&no_mitm_hosts);
         let gemini = Arc::clone(&gemini);
@@ -561,6 +561,7 @@ pub async fn run_proxy_with_listener(
                             req,
                             Arc::clone(&ca),
                             Arc::clone(&client),
+                            Arc::clone(&ws_client),
                             Arc::clone(&map_local),
                             Arc::clone(&no_mitm_hosts),
                             Arc::clone(&gemini),
@@ -587,10 +588,21 @@ pub async fn run_proxy_with_listener(
     }
 }
 
+/// A builder for an upstream client: accepts invalid certs (so we can chain
+/// through Proxyman/mitmproxy) and goes through `upstream_proxy` when set.
+fn upstream_client_builder(config: &ProxyConfig) -> anyhow::Result<reqwest::ClientBuilder> {
+    let mut builder = Client::builder().danger_accept_invalid_certs(true);
+    if let Some(proxy_url) = &config.upstream_proxy {
+        builder = builder.proxy(reqwest::Proxy::all(proxy_url)?);
+    }
+    Ok(builder)
+}
+
 async fn handle_request(
     mut req: Request<Incoming>,
     ca: Arc<CaCert>,
     client: Arc<Client>,
+    ws_client: Arc<Client>,
     map_local: Arc<Vec<MapLocalRule>>,
     no_mitm_hosts: Arc<Vec<String>>,
     gemini: Arc<crate::gemini::GeminiState>,
@@ -622,6 +634,7 @@ async fn handle_request(
                                 ca,
                                 host,
                                 client,
+                                ws_client,
                                 map_local,
                                 gemini,
                                 compress,
@@ -883,6 +896,7 @@ async fn handle_connect(
     ca: Arc<CaCert>,
     host: String,
     client: Arc<Client>,
+    ws_client: Arc<Client>,
     map_local: Arc<Vec<MapLocalRule>>,
     gemini: Arc<crate::gemini::GeminiState>,
     compress: Arc<crate::compress::CompressConfig>,
@@ -910,6 +924,7 @@ async fn handle_connect(
                     req,
                     host.clone(),
                     Arc::clone(&client),
+                    Arc::clone(&ws_client),
                     Arc::clone(&map_local),
                     Arc::clone(&gemini),
                     Arc::clone(&compress),
@@ -918,6 +933,8 @@ async fn handle_connect(
                 )
             }),
         )
+        // Lets a `101` hand the connection to `tunnel_websocket`.
+        .with_upgrades()
         .await
     {
         // hyper returns an error here mainly when the connection can't be shut
@@ -945,10 +962,96 @@ async fn relay_tunnel(upgraded: Upgraded, addr: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// True for a WebSocket opening handshake (RFC 6455 §4.1): `Upgrade: websocket`
+/// plus an `upgrade` token in `Connection`. Both are comma-separated token
+/// lists, matched case-insensitively.
+fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
+    let has_token = |name: hyper::header::HeaderName, token: &str| {
+        headers.get_all(name).iter().any(|v| {
+            v.to_str()
+                .is_ok_and(|s| s.split(',').any(|t| t.trim().eq_ignore_ascii_case(token)))
+        })
+    };
+    has_token(hyper::header::CONNECTION, "upgrade") && has_token(hyper::header::UPGRADE, "websocket")
+}
+
+/// Carry a WebSocket through the MITM. The handshake is replayed upstream on the
+/// HTTP/1.1-only client; on its `101` the client gets the server's handshake
+/// headers and the two connections are joined byte for byte. Frames are never
+/// parsed, so any subprotocol or extension passes untouched. A refusal (an auth
+/// failure, a `426`) reaches the client as the server sent it.
+async fn tunnel_websocket(
+    mut req: Request<()>,
+    url: String,
+    ws_client: Arc<Client>,
+) -> Response<ProxyBody> {
+    info!("Tunneling WebSocket {}", url);
+    let skipped = [
+        hyper::header::HOST,
+        hyper::header::ACCEPT_ENCODING,
+        hyper::header::CONTENT_LENGTH,
+    ];
+    let mut upstream = ws_client.request(req.method().clone(), &url);
+    for (k, v) in req.headers() {
+        if !skipped.contains(k) {
+            upstream = upstream.header(k.clone(), v.clone());
+        }
+    }
+    let bad_gateway = |e: reqwest::Error| {
+        Response::builder()
+            .status(502)
+            .body(full_body(Bytes::from(e.to_string())))
+            .unwrap()
+    };
+    let resp = match upstream.send().await {
+        Ok(resp) => resp,
+        Err(e) => {
+            error!("WebSocket handshake to {} failed: {}", url, e);
+            return bad_gateway(e);
+        }
+    };
+    let status = resp.status();
+    let mut reply = Response::builder().status(status);
+    for (k, v) in resp.headers() {
+        reply = reply.header(k.clone(), v.clone());
+    }
+    if status != hyper::StatusCode::SWITCHING_PROTOCOLS {
+        info!("WebSocket handshake to {} refused: {}", url, status);
+        let body = resp.bytes().await.unwrap_or_default();
+        return reply.body(full_body(body)).unwrap();
+    }
+    let mut server = match resp.upgrade().await {
+        Ok(io) => io,
+        Err(e) => {
+            error!("WebSocket upgrade from {} failed: {}", url, e);
+            return bad_gateway(e);
+        }
+    };
+    // Resolves once hyper has written our `101`, so it's awaited off this task.
+    let client_side = hyper::upgrade::on(&mut req);
+    tokio::spawn(async move {
+        match client_side.await {
+            Ok(io) => {
+                let mut client = TokioIo::new(io);
+                match tokio::io::copy_bidirectional(&mut client, &mut server).await {
+                    Ok((up, down)) => {
+                        debug!("WebSocket {} closed ({} bytes up, {} down)", url, up, down)
+                    }
+                    // Either side hanging up is routine teardown, as in `relay_tunnel`.
+                    Err(e) => debug!("WebSocket {} closed early: {}", url, e),
+                }
+            }
+            Err(e) => error!("WebSocket client upgrade for {} failed: {}", url, e),
+        }
+    });
+    reply.body(full_body(Bytes::new())).unwrap()
+}
+
 async fn handle_intercepted_request(
     req: Request<Incoming>,
     host: String,
     client: Arc<Client>,
+    ws_client: Arc<Client>,
     map_local: Arc<Vec<MapLocalRule>>,
     gemini: Arc<crate::gemini::GeminiState>,
     compress: Arc<crate::compress::CompressConfig>,
@@ -976,6 +1079,13 @@ async fn handle_intercepted_request(
         };
         info!("Map Local hit: {} {} -> {}", parts.method, url, source);
         return Ok(box_full(build_map_local_response(rule).await));
+    }
+
+    // A WebSocket's `101` hands the connection over, so it's tunneled rather
+    // than forwarded. After Map Local, so a rule can still answer a socket URL;
+    // before dedup, which would replay one connection's `101` to another client.
+    if is_websocket_upgrade(&parts.headers) {
+        return Ok(tunnel_websocket(Request::from_parts(parts, ()), url, ws_client).await);
     }
 
     // Gemini API (opencode @ai-sdk/google) via MITM of the default Google host.
@@ -1609,5 +1719,37 @@ mod tests {
         // where it went before the Cline surface existed. This is the line that
         // keeps "always on" from silently spending a Cline account.
         assert_eq!(route("z-ai/glm-5.3-flash", &defaults), OpenAI);
+    }
+
+    #[test]
+    fn websocket_upgrade_needs_both_headers_as_tokens() {
+        let headers = |pairs: &[(&'static str, &'static str)]| {
+            let mut h = HeaderMap::new();
+            for (k, v) in pairs {
+                h.append(*k, v.parse().unwrap());
+            }
+            h
+        };
+        // What Claude Code's voice stream sends, and a token in a list.
+        assert!(is_websocket_upgrade(&headers(&[
+            ("connection", "Upgrade"),
+            ("upgrade", "websocket")
+        ])));
+        assert!(is_websocket_upgrade(&headers(&[
+            ("connection", "keep-alive, upgrade"),
+            ("upgrade", "WebSocket")
+        ])));
+        // Either header alone, or another protocol, is an ordinary request.
+        assert!(!is_websocket_upgrade(&headers(&[("upgrade", "websocket")])));
+        assert!(!is_websocket_upgrade(&headers(&[("connection", "upgrade")])));
+        assert!(!is_websocket_upgrade(&headers(&[
+            ("connection", "upgrade"),
+            ("upgrade", "h2c")
+        ])));
+        // A token, not a substring.
+        assert!(!is_websocket_upgrade(&headers(&[
+            ("connection", "upgraded"),
+            ("upgrade", "websocket")
+        ])));
     }
 }
