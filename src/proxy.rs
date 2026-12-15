@@ -418,11 +418,7 @@ pub async fn run_proxy_with_listener(
         info!("Using upstream proxy: {}", proxy_url);
     }
     let client = Arc::new(upstream_client_builder(&config)?.build()?);
-    let ws_clients = Arc::new(WsClients {
-        proxied: upstream_client_builder(&config)?.http1_only().build()?,
-        direct: Client::builder().no_proxy().http1_only().build()?,
-        direct_urls: config.no_mitm_websockets.clone(),
-    });
+    let ws_clients = Arc::new(WsClients::new(&config)?);
     if !ws_clients.direct_urls.is_empty() {
         info!(
             "WebSockets dialed directly: {}",
@@ -995,6 +991,23 @@ struct WsClients {
     direct_urls: Vec<String>,
 }
 
+impl WsClients {
+    fn new(config: &ProxyConfig) -> anyhow::Result<Self> {
+        // A redirect is the client's to see, like any other refusal.
+        let build = |builder: reqwest::ClientBuilder| {
+            builder
+                .http1_only()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+        };
+        Ok(Self {
+            proxied: build(upstream_client_builder(config)?)?,
+            direct: build(Client::builder().no_proxy())?,
+            direct_urls: config.no_mitm_websockets.clone(),
+        })
+    }
+}
+
 /// Whether `url` (the `https://` form `handle_intercepted_request` builds)
 /// matches a `no_mitm_websockets` pattern. Patterns are written as `wss://`
 /// URLs, the address the client dialed, so that's the form matched.
@@ -1058,8 +1071,13 @@ async fn tunnel_websocket(
     }
     if status != hyper::StatusCode::SWITCHING_PROTOCOLS {
         info!("WebSocket handshake to {} refused: {}", url, status);
-        let body = resp.bytes().await.unwrap_or_default();
-        return reply.body(full_body(body)).unwrap();
+        return match resp.bytes().await {
+            Ok(body) => reply.body(full_body(body)).unwrap(),
+            Err(e) => {
+                error!("WebSocket refusal from {} cut short: {}", url, e);
+                bad_gateway(e)
+            }
+        };
     }
     let mut server = match resp.upgrade().await {
         Ok(io) => io,
@@ -1123,9 +1141,10 @@ async fn handle_intercepted_request(
     }
 
     // A WebSocket's `101` hands the connection over, so it's tunneled rather
-    // than forwarded. After Map Local, so a rule can still answer a socket URL;
-    // before dedup, which would replay one connection's `101` to another client.
-    if is_websocket_upgrade(&parts.headers) {
+    // than forwarded: the forward path would buffer it as an empty reply and
+    // leave the connections unjoined. After Map Local, so a rule can still
+    // answer a socket URL. The handshake is always a GET, so no body is dropped.
+    if parts.method == Method::GET && is_websocket_upgrade(&parts.headers) {
         return Ok(tunnel_websocket(Request::from_parts(parts, ()), url, ws_clients).await);
     }
 
@@ -1780,6 +1799,12 @@ mod tests {
             ("connection", "keep-alive, upgrade"),
             ("upgrade", "WebSocket")
         ])));
+        // The token on a second `Connection` line.
+        assert!(is_websocket_upgrade(&headers(&[
+            ("connection", "keep-alive"),
+            ("connection", "upgrade"),
+            ("upgrade", "websocket")
+        ])));
         // Either header alone, or another protocol, is an ordinary request.
         assert!(!is_websocket_upgrade(&headers(&[("upgrade", "websocket")])));
         assert!(!is_websocket_upgrade(&headers(&[("connection", "upgrade")])));
@@ -1808,5 +1833,89 @@ mod tests {
         let https = vec!["https://api.anthropic.com/api/ws/*".to_string()];
         assert!(!dials_websocket_direct(&https, voice));
         assert!(!dials_websocket_direct(&[], voice));
+    }
+
+    /// Sends a handshake, then `frames`, through `tunnel_websocket`, served by
+    /// hyper as in the MITM branch. The upstream answers with `reply`, echoes
+    /// four bytes if that was a `101`, and hangs up. Returns what the client got,
+    /// up to and including `until`.
+    async fn through_tunnel(reply: &'static str, frames: &str, until: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/ws", upstream.local_addr().unwrap());
+        tokio::spawn(async move {
+            // A loop, so a followed redirect would get an answer too.
+            while let Ok((mut socket, _)) = upstream.accept().await {
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(socket.read_u8().await.unwrap());
+                }
+                socket.write_all(reply.as_bytes()).await.unwrap();
+                if reply.starts_with("HTTP/1.1 101") {
+                    let mut frame = [0; 4];
+                    socket.read_exact(&mut frame).await.unwrap();
+                    socket.write_all(&frame).await.unwrap();
+                }
+            }
+        });
+
+        let clients = WsClients::new(&ProxyConfig::default()).unwrap();
+        // `proxied` would pick up an `HTTP_PROXY` from the shell running the tests.
+        let clients = Arc::new(WsClients {
+            proxied: clients.direct.clone(),
+            ..clients
+        });
+        let (mut client, server) = tokio::io::duplex(4096);
+        tokio::spawn(
+            http1::Builder::new()
+                .serve_connection(
+                    TokioIo::new(server),
+                    service_fn(move |req: Request<Incoming>| {
+                        let reply = tunnel_websocket(req.map(|_| ()), url.clone(), clients.clone());
+                        async move { Ok::<_, hyper::Error>(reply.await) }
+                    }),
+                )
+                .with_upgrades(),
+        );
+        let handshake = "GET /ws HTTP/1.1\r\nHost: ws.test\r\nConnection: Upgrade\r\n\
+                         Upgrade: websocket\r\n\r\n";
+        client.write_all(handshake.as_bytes()).await.unwrap();
+        client.write_all(frames.as_bytes()).await.unwrap();
+
+        let mut got = String::new();
+        while !got.contains(until) {
+            match client.read_u8().await {
+                Ok(byte) => got.push(byte as char),
+                Err(_) => break,
+            }
+        }
+        got
+    }
+
+    #[tokio::test]
+    async fn websocket_tunnel_joins_both_ends_after_the_101() {
+        let reply = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n\
+                     Upgrade: websocket\r\nSec-WebSocket-Accept: from-server\r\n\r\n";
+        let got = through_tunnel(reply, "ping", "ping").await;
+        assert!(got.starts_with("HTTP/1.1 101"), "{got}");
+        assert!(got.contains("from-server"), "{got}");
+        assert!(got.ends_with("\r\n\r\nping"), "{got}");
+    }
+
+    #[tokio::test]
+    async fn websocket_refusals_reach_the_client_as_sent() {
+        let refused = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 6\r\n\r\nno key";
+        let got = through_tunnel(refused, "", "no key").await;
+        assert!(got.starts_with("HTTP/1.1 401"), "{got}");
+        assert!(got.ends_with("no key"), "{got}");
+        // A redirect is relayed, not followed.
+        let moved = "HTTP/1.1 302 Found\r\nLocation: /else\r\nContent-Length: 0\r\n\r\n";
+        let got = through_tunnel(moved, "", "\r\n\r\n").await;
+        assert!(got.starts_with("HTTP/1.1 302"), "{got}");
+        // A body cut short is a 502, not the upstream's status with nothing in it.
+        let cut = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 99\r\n\r\nno";
+        let got = through_tunnel(cut, "", "\r\n\r\n").await;
+        assert!(got.starts_with("HTTP/1.1 502"), "{got}");
     }
 }
