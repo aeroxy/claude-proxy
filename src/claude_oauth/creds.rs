@@ -449,9 +449,15 @@ pub async fn ensure_fresh(write_back: bool, rejected: Option<&str>) -> anyhow::R
         if is_invalid_grant(status, &body) {
             drop_dead_memory_token(&cred.refresh_token);
         }
-        anyhow::bail!(
-            "Claude token refresh failed ({status}): {body}. Re-run `claude` and sign in again."
-        );
+        let hint = if crate::oauth_util::is_transient(status) {
+            ""
+        } else {
+            ". Re-run `claude` and sign in again."
+        };
+        // The status stays in the error for `token_failure`.
+        return Err(anyhow::Error::msg(status).context(format!(
+            "Claude token refresh failed ({status}): {body}{hint}"
+        )));
     }
 
     let refreshed: RefreshResponse = resp.json().await?;

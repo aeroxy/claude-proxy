@@ -136,6 +136,10 @@ Cline's own client:
   "this credential is dead". A timeout, a 5xx, a 429 keeps the stored credential and
   retries. The cline client carries a scar from exactly this: a blip landing just after
   expiry was read as a rejection and logged out every Cline process on the machine.
+  The client is told the same way (`oauth_util::token_failure`, shared with the
+  Claude-OAuth surface): no reply from the token endpoint, a 5xx, a 408 or a 429 is a
+  `502`, which an SDK retries. A `401`, which reads as "sign in again", is only for a
+  missing or refused credential.
 
 A 401 from the chat endpoint triggers one forced refresh and one retry, passing the
 *rejected* token so `ensure_fresh` can tell "the store still holds the bad token" apart

@@ -1,9 +1,36 @@
 //! Shared browser-OAuth helpers used by [`crate::reauth`] (the automatic
 //! re-auth on `invalid_grant`) and [`crate::login`] (the `login` subcommands):
 //! a minimal localhost callback server, percent-encoding, and opening a URL in
-//! the default browser.
+//! the default browser. Also [`token_failure`], how a failed refresh is reported
+//! to the client.
 
+use hyper::StatusCode;
 use tracing::warn;
+
+/// Whether a token endpoint's refusal says nothing about the credential, so the
+/// same refresh may work later.
+pub fn is_transient(status: StatusCode) -> bool {
+    status.is_server_error() || matches!(status.as_u16(), 408 | 429)
+}
+
+/// The status and error type to answer a client with when there's no token for
+/// its request. A `401` tells it to sign in again, so that's only for a
+/// credential that is missing or was refused. When the token endpoint couldn't
+/// be reached or had a problem of its own it's a `502`, which SDKs retry.
+///
+/// Reads what the `creds` modules leave in the error: the endpoint's status, or
+/// the [`reqwest::Error`] of a call that got no answer.
+pub fn token_failure(e: &anyhow::Error) -> (StatusCode, &'static str) {
+    let transient = match e.downcast_ref::<StatusCode>() {
+        Some(status) => is_transient(*status),
+        None => e.is::<reqwest::Error>(),
+    };
+    if transient {
+        (StatusCode::BAD_GATEWAY, "api_error")
+    } else {
+        (StatusCode::UNAUTHORIZED, "authentication_error")
+    }
+}
 
 /// Accept a single connection on `listener`, parse the OAuth redirect, and
 /// return the `code` query parameter. Responds to the browser with a small

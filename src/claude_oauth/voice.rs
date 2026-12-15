@@ -21,6 +21,7 @@ use tracing::info;
 
 use super::{creds, disguise, error_response, UPSTREAM_BASE};
 use crate::config::ClaudeOAuthConfig;
+use crate::oauth_util::token_failure;
 use crate::proxy::{is_websocket_upgrade, tunnel_websocket, ProxyBody, WsClients};
 
 const PATH: &str = "/claude_code/speech_to_text/voice_stream";
@@ -188,11 +189,8 @@ where
 }
 
 fn no_credential(e: anyhow::Error) -> Response<ProxyBody> {
-    error_response(
-        StatusCode::UNAUTHORIZED,
-        &format!("Claude credential unavailable: {e}"),
-        "authentication_error",
-    )
+    let (status, kind) = token_failure(&e);
+    error_response(status, &format!("Claude credential unavailable: {e}"), kind)
 }
 
 fn set_bearer(req: &mut Request<()>, token: &str) -> anyhow::Result<()> {

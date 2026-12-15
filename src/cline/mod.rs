@@ -44,6 +44,7 @@ use serde_json::{json, Value};
 use tracing::{info, warn};
 
 use crate::config::{ClineConfig, OpenAIProvider};
+use crate::oauth_util::token_failure;
 use crate::proxy::{full_body, stream_passthrough, ProxyBody};
 
 /// The host we gate MITM interception on.
@@ -421,11 +422,8 @@ async fn handle(
     let mut token = match creds::ensure_fresh(cfg, auth_dirs, None).await {
         Ok(t) => t,
         Err(e) => {
-            return error_response(
-                StatusCode::UNAUTHORIZED,
-                &format!("Cline credential unavailable: {e}"),
-                "authentication_error",
-            )
+            let (status, kind) = token_failure(&e);
+            return error_response(status, &format!("Cline credential unavailable: {e}"), kind);
         }
     };
 
@@ -481,11 +479,12 @@ async fn handle(
                 }
             }
             Err(e) => {
+                let (status, kind) = token_failure(&e);
                 return error_response(
-                    StatusCode::UNAUTHORIZED,
+                    status,
                     &format!("Token refresh after 401 failed: {e}"),
-                    "authentication_error",
-                )
+                    kind,
+                );
             }
         }
     }

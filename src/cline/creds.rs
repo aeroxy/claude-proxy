@@ -484,9 +484,9 @@ pub fn persist_login(dir: &Path, data: &AuthData) -> anyhow::Result<PathBuf> {
 
 /// Return a usable **bare** access token, refreshing if needed.
 ///
-/// `rejected` is the token Cline just refused (post-401 retry only). Errors are
-/// the caller's cue to surface a 401; the stored credential is left alone unless
-/// the refusal was `invalid_grant`-shaped.
+/// `rejected` is the token Cline just refused (post-401 retry only). The caller
+/// answers an error with [`crate::oauth_util::token_failure`]'s status; the stored
+/// credential is left alone unless the refusal was `invalid_grant`-shaped.
 pub async fn ensure_fresh(
     cfg: &ClineConfig,
     auth_dirs: &[PathBuf],
@@ -536,7 +536,9 @@ pub async fn ensure_fresh(
                  `claude-proxy login cline` to sign in again."
             );
         }
-        anyhow::bail!("Cline token refresh failed ({status}): {body}");
+        // The status stays in the error for `token_failure`.
+        return Err(anyhow::Error::msg(status)
+            .context(format!("Cline token refresh failed ({status}): {body}")));
     }
 
     let data = unwrap_auth(&body)?;
@@ -920,6 +922,56 @@ mod tests {
         assert_eq!(v["lastUsedProvider"], "cline");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What a client is told when the refresh fails, against a token endpoint
+    /// answering `reply` (`None`: nothing is listening).
+    async fn refresh_failure(name: &str, reply: Option<&'static str>) -> (u16, &'static str) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let endpoint = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", endpoint.local_addr().unwrap());
+        match reply {
+            Some(reply) => {
+                tokio::spawn(async move {
+                    let (mut socket, _) = endpoint.accept().await.unwrap();
+                    let _ = socket.read(&mut [0; 4096]).await.unwrap();
+                    socket.write_all(reply.as_bytes()).await.unwrap();
+                });
+            }
+            None => drop(endpoint),
+        }
+        let path = std::env::temp_dir().join(format!("cline-{name}-{}.json", std::process::id()));
+        std::fs::write(
+            &path,
+            r#"{"providers":{"cline":{"settings":{"auth":{
+                "accessToken":"workos:a","refreshToken":"r","expiresAt":1}}}}}"#,
+        )
+        .unwrap();
+        let cfg = ClineConfig {
+            base_url,
+            settings_path: Some(path.clone()),
+            ..Default::default()
+        };
+        let err = ensure_fresh(&cfg, &[], None).await.unwrap_err();
+        let _ = std::fs::remove_file(&path);
+        let (status, kind) = crate::oauth_util::token_failure(&err);
+        (status.as_u16(), kind)
+    }
+
+    #[tokio::test]
+    async fn only_a_refused_credential_is_a_401_to_the_client() {
+        let down = "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\nupstream boom";
+        assert_eq!(
+            refresh_failure("down", Some(down)).await,
+            (502, "api_error")
+        );
+        assert_eq!(refresh_failure("gone", None).await, (502, "api_error"));
+        let dead =
+            "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n{\"error\":\"invalid_grant\"}";
+        assert_eq!(
+            refresh_failure("dead", Some(dead)).await,
+            (401, "authentication_error")
+        );
     }
 
     /// `providers.json` is the real CLI's file: a write-back must leave its mode

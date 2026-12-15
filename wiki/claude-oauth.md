@@ -82,6 +82,11 @@ Three invariants carried over from the rest of the codebase:
   refused, because under `write_back = false` the cache is the only copy of the
   live refresh token and a network blip must not discard it.
 
+When there's no token for a request, the client gets a `401` only if the credential
+is missing or was refused. If the token endpoint didn't answer, or answered 5xx, 408
+or 429, it's a `502` (`oauth_util::token_failure`, shared with the Cline surface):
+signing in again wouldn't help, and an SDK retries a 5xx.
+
 ## Routing
 
 | Transport | Gate |
@@ -380,7 +385,8 @@ key gets a `101` like any other handshake, then `account_session_invalid` and cl
 was accepted; the first message does.
 
 **Replies of our own.** `404` without a `[claude_oauth]` table, `426` for anything
-but a WebSocket handshake, `401` when there's no usable credential.
+but a WebSocket handshake, `401` when there's no usable credential, `502` when it
+couldn't be refreshed just now.
 
 **Messages.** Binary frames of audio go up, and `{"type":"CloseStream"}` ends the
 stream. Down come `TranscriptText` (its `data` is the whole transcript so far, not
