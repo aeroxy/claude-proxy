@@ -87,11 +87,39 @@ pub fn start(config_path: Option<PathBuf>, port: Option<u16>) -> anyhow::Result<
     let result = (|| -> anyhow::Result<()> {
         let ca = certs::get_or_create_ca(&cfg)?;
         let rt = tokio::runtime::Runtime::new()?;
-        rt.block_on(proxy::run_proxy_with_listener(listener, ca, cfg))
+        rt.block_on(async {
+            tokio::select! {
+                r = proxy::run_proxy_with_listener(listener, ca, cfg) => r,
+                sig = termination_signal() => {
+                    info!("Received {sig}; shutting down");
+                    Ok(())
+                }
+            }
+        })
     })();
+    // A SIGKILL (or a jetsam kill) can't be caught, so a log that stops with no
+    // line here means the process was killed that way.
+    info!("Daemon exiting");
 
     let _ = fs::remove_file(&pid_path);
     result
+}
+
+/// Resolves with the name of the first catchable termination signal. Without
+/// this the default action kills the daemon before it can log anything.
+async fn termination_signal() -> &'static str {
+    use tokio::signal::unix::{signal, SignalKind};
+
+    let mut term = signal(SignalKind::terminate()).expect("install SIGTERM handler");
+    let mut int = signal(SignalKind::interrupt()).expect("install SIGINT handler");
+    let mut hup = signal(SignalKind::hangup()).expect("install SIGHUP handler");
+    let mut quit = signal(SignalKind::quit()).expect("install SIGQUIT handler");
+    tokio::select! {
+        _ = term.recv() => "SIGTERM",
+        _ = int.recv() => "SIGINT",
+        _ = hup.recv() => "SIGHUP",
+        _ = quit.recv() => "SIGQUIT",
+    }
 }
 
 pub fn stop(port: Option<u16>) -> anyhow::Result<()> {
