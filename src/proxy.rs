@@ -418,9 +418,17 @@ pub async fn run_proxy_with_listener(
         info!("Using upstream proxy: {}", proxy_url);
     }
     let client = Arc::new(upstream_client_builder(&config)?.build()?);
-    // A WebSocket handshake needs HTTP/1.1: an upgrade can't ride an h2 stream,
-    // and the forwarding client offers h2 to every server that speaks it.
-    let ws_client = Arc::new(upstream_client_builder(&config)?.http1_only().build()?);
+    let ws_clients = Arc::new(WsClients {
+        proxied: upstream_client_builder(&config)?.http1_only().build()?,
+        direct: Client::builder().no_proxy().http1_only().build()?,
+        direct_urls: config.no_mitm_websockets.clone(),
+    });
+    if !ws_clients.direct_urls.is_empty() {
+        info!(
+            "WebSockets dialed directly: {}",
+            ws_clients.direct_urls.join(", ")
+        );
+    }
     let map_local = Arc::new(config.map_local.clone());
     if !map_local.is_empty() {
         info!("Loaded {} Map Local rule(s)", map_local.len());
@@ -536,7 +544,7 @@ pub async fn run_proxy_with_listener(
         let (stream, _) = listener.accept().await?;
         let ca = Arc::clone(&ca);
         let client = Arc::clone(&client);
-        let ws_client = Arc::clone(&ws_client);
+        let ws_clients = Arc::clone(&ws_clients);
         let map_local = Arc::clone(&map_local);
         let no_mitm_hosts = Arc::clone(&no_mitm_hosts);
         let gemini = Arc::clone(&gemini);
@@ -561,7 +569,7 @@ pub async fn run_proxy_with_listener(
                             req,
                             Arc::clone(&ca),
                             Arc::clone(&client),
-                            Arc::clone(&ws_client),
+                            Arc::clone(&ws_clients),
                             Arc::clone(&map_local),
                             Arc::clone(&no_mitm_hosts),
                             Arc::clone(&gemini),
@@ -602,7 +610,7 @@ async fn handle_request(
     mut req: Request<Incoming>,
     ca: Arc<CaCert>,
     client: Arc<Client>,
-    ws_client: Arc<Client>,
+    ws_clients: Arc<WsClients>,
     map_local: Arc<Vec<MapLocalRule>>,
     no_mitm_hosts: Arc<Vec<String>>,
     gemini: Arc<crate::gemini::GeminiState>,
@@ -634,7 +642,7 @@ async fn handle_request(
                                 ca,
                                 host,
                                 client,
-                                ws_client,
+                                ws_clients,
                                 map_local,
                                 gemini,
                                 compress,
@@ -896,7 +904,7 @@ async fn handle_connect(
     ca: Arc<CaCert>,
     host: String,
     client: Arc<Client>,
-    ws_client: Arc<Client>,
+    ws_clients: Arc<WsClients>,
     map_local: Arc<Vec<MapLocalRule>>,
     gemini: Arc<crate::gemini::GeminiState>,
     compress: Arc<crate::compress::CompressConfig>,
@@ -924,7 +932,7 @@ async fn handle_connect(
                     req,
                     host.clone(),
                     Arc::clone(&client),
-                    Arc::clone(&ws_client),
+                    Arc::clone(&ws_clients),
                     Arc::clone(&map_local),
                     Arc::clone(&gemini),
                     Arc::clone(&compress),
@@ -975,17 +983,50 @@ fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
     has_token(hyper::header::CONNECTION, "upgrade") && has_token(hyper::header::UPGRADE, "websocket")
 }
 
-/// Carry a WebSocket through the MITM. The handshake is replayed upstream on the
-/// HTTP/1.1-only client; on its `101` the client gets the server's handshake
+/// The clients a WebSocket handshake is replayed on. Both are HTTP/1.1-only: an
+/// upgrade can't ride an h2 stream, and the forwarding client offers h2 to every
+/// server that speaks it.
+struct WsClients {
+    /// Through `upstream_proxy`, like any forward.
+    proxied: Client,
+    /// `no_proxy()`, for a URL in `no_mitm_websockets`. Validates certificates:
+    /// the forwarding client skips that only to chain through another MITM.
+    direct: Client,
+    direct_urls: Vec<String>,
+}
+
+/// Whether `url` (the `https://` form `handle_intercepted_request` builds)
+/// matches a `no_mitm_websockets` pattern. Patterns are written as `wss://`
+/// URLs, the address the client dialed, so that's the form matched.
+fn dials_websocket_direct(patterns: &[String], url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let wss = format!("wss://{rest}");
+    patterns.iter().any(|p| wildcard_match(p, &wss))
+}
+
+/// Carry a WebSocket through the MITM. The handshake is replayed upstream on an
+/// HTTP/1.1-only client (direct for a `no_mitm_websockets` URL, otherwise via
+/// `upstream_proxy`); on its `101` the client gets the server's handshake
 /// headers and the two connections are joined byte for byte. Frames are never
 /// parsed, so any subprotocol or extension passes untouched. A refusal (an auth
 /// failure, a `426`) reaches the client as the server sent it.
 async fn tunnel_websocket(
     mut req: Request<()>,
     url: String,
-    ws_client: Arc<Client>,
+    ws_clients: Arc<WsClients>,
 ) -> Response<ProxyBody> {
-    info!("Tunneling WebSocket {}", url);
+    let ws_client = if dials_websocket_direct(&ws_clients.direct_urls, &url) {
+        info!(
+            "Tunneling WebSocket {} (direct, not via upstream_proxy)",
+            url
+        );
+        &ws_clients.direct
+    } else {
+        info!("Tunneling WebSocket {}", url);
+        &ws_clients.proxied
+    };
     let skipped = [
         hyper::header::HOST,
         hyper::header::ACCEPT_ENCODING,
@@ -1051,7 +1092,7 @@ async fn handle_intercepted_request(
     req: Request<Incoming>,
     host: String,
     client: Arc<Client>,
-    ws_client: Arc<Client>,
+    ws_clients: Arc<WsClients>,
     map_local: Arc<Vec<MapLocalRule>>,
     gemini: Arc<crate::gemini::GeminiState>,
     compress: Arc<crate::compress::CompressConfig>,
@@ -1085,7 +1126,7 @@ async fn handle_intercepted_request(
     // than forwarded. After Map Local, so a rule can still answer a socket URL;
     // before dedup, which would replay one connection's `101` to another client.
     if is_websocket_upgrade(&parts.headers) {
-        return Ok(tunnel_websocket(Request::from_parts(parts, ()), url, ws_client).await);
+        return Ok(tunnel_websocket(Request::from_parts(parts, ()), url, ws_clients).await);
     }
 
     // Gemini API (opencode @ai-sdk/google) via MITM of the default Google host.
@@ -1751,5 +1792,21 @@ mod tests {
             ("connection", "upgraded"),
             ("upgrade", "websocket")
         ])));
+    }
+
+    #[test]
+    fn websocket_direct_patterns_match_the_wss_url() {
+        let patterns = vec!["wss://api.anthropic.com/api/ws/*".to_string()];
+        let voice = "https://api.anthropic.com/api/ws/speech_to_text/voice_stream?language=en";
+        assert!(dials_websocket_direct(&patterns, voice));
+        // Another socket on the same host stays on `upstream_proxy`.
+        assert!(!dials_websocket_direct(
+            &patterns,
+            "https://api.anthropic.com/v1/socket"
+        ));
+        // Patterns name the `wss://` address the client dialed, not our `https://` form.
+        let https = vec!["https://api.anthropic.com/api/ws/*".to_string()];
+        assert!(!dials_websocket_direct(&https, voice));
+        assert!(!dials_websocket_direct(&[], voice));
     }
 }

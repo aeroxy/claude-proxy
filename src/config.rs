@@ -18,6 +18,13 @@ pub struct ProxyConfig {
     /// through `upstream_proxy`.
     #[serde(default)]
     pub no_mitm_hosts: Vec<String>,
+    /// WebSocket URLs (`wss://…`, wildcards as in Map Local) whose handshake is
+    /// dialed directly instead of through `upstream_proxy`. TLS is still
+    /// terminated here: the socket shares its host with traffic we intercept, and
+    /// its URL is only visible inside TLS. Its frames already pass untouched, so
+    /// this only keeps it away from a chained MITM, not from this proxy.
+    #[serde(default)]
+    pub no_mitm_websockets: Vec<String>,
     /// PEM-encoded X.509 CA cert to use for MITM instead of the auto-generated one.
     /// Must be set together with ca_key_path.
     pub ca_cert_path: Option<PathBuf>,

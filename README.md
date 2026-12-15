@@ -191,6 +191,12 @@ Hosts listed in `no_mitm_hosts` are never intercepted: their `CONNECT` is relaye
 no_mitm_hosts = ["mcp-proxy.anthropic.com"]
 ```
 
+A WebSocket can't be left out that way when it shares a host with traffic the proxy has to see. Claude Code's voice dictation opens `wss://api.anthropic.com/api/ws/speech_to_text/voice_stream`, on the same host as every API call. Its URL only shows once TLS is terminated, so the proxy always decrypts it. Its frames are already passed through untouched. What `no_mitm_websockets` changes is the route: a WebSocket whose URL matches one of its patterns (written as `wss://` URLs, with the same wildcards) is sent straight to the server instead of through `upstream_proxy`, so a chained Proxyman or mitmproxy never sees it. The rest of the host is intercepted as usual. It is a top-level key too.
+
+```toml
+no_mitm_websockets = ["wss://api.anthropic.com/api/ws/*"]
+```
+
 ### Map Local
 
 Make the proxy return a fixed response for a URL match — useful for silencing telemetry, blocking update checks, or replaying canned fixtures without sending upstream traffic. Each `[[map_local]]` rule needs a `url` (with `*` and `?` wildcards allowed) and may pin a `method`. The body comes from one of: an inline `body` string, a `file` path on disk, or neither (empty body). When the body is a file, the proxy reads it live on every matching request, so editing the file is reflected immediately without restarting the proxy.

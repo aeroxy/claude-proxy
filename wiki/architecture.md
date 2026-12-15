@@ -36,7 +36,7 @@ Around that branch the listener adds CORS (`cors.rs`), so browser pages on any o
 
 #### A2. WebSocket tunnel
 - **Trigger**: a WebSocket opening handshake (`Connection: upgrade` + `Upgrade: websocket`, matched as tokens), e.g. Claude Code's voice dictation at `wss://api.anthropic.com/api/ws/speech_to_text/voice_stream`.
-- **Logic (`tunnel_websocket`)**: the handshake is replayed upstream on a dedicated `http1_only()` client (an upgrade can't ride h2, which the forwarding client would negotiate), through `upstream_proxy` like any forward. On `101` the client gets the server's handshake headers and the two connections are joined with `copy_bidirectional`; frames are never parsed. Any other status (a 401, a 426) is returned to the client as the server sent it.
+- **Logic (`tunnel_websocket`)**: the handshake is replayed upstream on a dedicated `http1_only()` client (an upgrade can't ride h2, which the forwarding client would negotiate), through `upstream_proxy` like any forward. A URL matching a `no_mitm_websockets` pattern (matched in its `wss://` form, `*`/`?` wildcards) uses a second `http1_only()` client built with `no_proxy()` instead, so it skips the chained proxy; that one validates certificates, since nothing sits between it and the server. On `101` the client gets the server's handshake headers and the two connections are joined with `copy_bidirectional`; frames are never parsed. Any other status (a 401, a 426) is returned to the client as the server sent it.
 - **Placement**: after Map Local, before dedup. Dedup would replay a buffered `101` to a second client with no connection behind it.
 
 #### B. Google OAuth Token Caching
@@ -74,6 +74,7 @@ See [request-dedup.md](request-dedup.md) for the in-flight dedup machinery (`Buf
 - **`config.toml`**: Supports the following fields:
   - `upstream_proxy`: Route upstream traffic through another proxy (e.g., `"http://127.0.0.1:9090"`).
   - `no_mitm_hosts` (optional list): Hosts relayed as an opaque tunnel instead of being intercepted. See the exception under section 1.
+  - `no_mitm_websockets` (optional list): `wss://` URL patterns whose WebSocket is dialed directly rather than through `upstream_proxy`. TLS is still terminated (the URL is only visible inside it). See "A2. WebSocket tunnel".
   - `ca_cert_path` / `ca_key_path` (optional, must be set together): Use a user-supplied PEM CA cert+key instead of the auto-generated one. Both must point to PEM-encoded files. Tilde expansion is supported. If only one is set, the proxy exits with an error at startup.
   - `[[map_local]]` (zero or more): Map a wildcard URL + optional method to a fixed response (inline `body`, local `file`, or empty). See section "A. Map Local" above and the example config in [README.md](../README.md). Tilde expansion is applied to `file` at config load.
 - **CA loading precedence** (`certs::get_or_create_ca`):
