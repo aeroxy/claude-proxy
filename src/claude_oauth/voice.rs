@@ -129,7 +129,7 @@ pub async fn handle(
     if req.method() != Method::GET || !is_websocket_upgrade(req.headers()) {
         let mut resp = error_response(
             StatusCode::UPGRADE_REQUIRED,
-            "This is a WebSocket endpoint: connect with ws://",
+            "This is a WebSocket endpoint: open it with a WebSocket client",
             "invalid_request_error",
         );
         let headers = resp.headers_mut();
@@ -299,7 +299,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn what_cant_be_served_is_refused_before_the_credential_is_read() {
+    async fn anything_but_a_configured_handshake_is_refused() {
         let ws = WsClients::for_tests();
         let cfg = ClaudeOAuthConfig::default();
         let handshake = |method: Method| {
