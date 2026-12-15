@@ -19,11 +19,15 @@
 //!   `claude` CLI is never hijacked — same safety crux as
 //!   [`crate::gemini::anthropic`]'s gate.
 //!
+//! [`voice`] serves the CLI's voice dictation socket with the same credential,
+//! origin mode only.
+//!
 //! Dedup: registered by the caller in `REQUEST_PROMISES` exactly like the routed
 //! Gemini-Anthropic path, since this early-returns past the shared dedup block.
 
 pub mod creds;
 pub mod disguise;
+pub mod voice;
 
 use std::borrow::Cow;
 use std::collections::HashMap;

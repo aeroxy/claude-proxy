@@ -686,6 +686,12 @@ async fn handle_request(
             return Ok(box_full(build_map_local_response(rule).await));
         }
 
+        if crate::claude_oauth::voice::is_voice_path(&path) {
+            let req = Request::from_parts(parts, ());
+            let cfg = claude_oauth.as_ref().as_ref();
+            return Ok(crate::claude_oauth::voice::handle(req, &ws_clients, cfg).await);
+        }
+
         if crate::gemini::is_gemini_path(&path) {
             let raw_body = incoming_body.collect().await?.to_bytes();
             let body_bytes = if compress.providers.is_empty() {
@@ -970,7 +976,7 @@ async fn relay_tunnel(upgraded: Upgraded, addr: &str) -> anyhow::Result<()> {
 /// True for a WebSocket opening handshake (RFC 6455 §4.1): `Upgrade: websocket`
 /// plus an `upgrade` token in `Connection`. Both are comma-separated token
 /// lists, matched case-insensitively.
-fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
+pub(crate) fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
     let has_token = |name: hyper::header::HeaderName, token: &str| {
         headers.get_all(name).iter().any(|v| {
             v.to_str()
@@ -983,7 +989,7 @@ fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
 /// The clients a WebSocket handshake is replayed on. Both are HTTP/1.1-only: an
 /// upgrade can't ride an h2 stream, and the forwarding client offers h2 to every
 /// server that speaks it.
-struct WsClients {
+pub(crate) struct WsClients {
     /// Through `upstream_proxy`, like any forward.
     proxied: Client,
     /// `no_proxy()`, for a URL in `no_mitm_websockets`. Validates certificates:
@@ -1007,6 +1013,17 @@ impl WsClients {
             direct_urls: config.no_mitm_websockets.clone(),
         })
     }
+
+    /// Dials everything directly: `proxied` would pick up an `HTTP_PROXY` from
+    /// the shell running the tests.
+    #[cfg(test)]
+    pub(crate) fn for_tests() -> Self {
+        let clients = Self::new(&ProxyConfig::default()).unwrap();
+        Self {
+            proxied: clients.direct.clone(),
+            ..clients
+        }
+    }
 }
 
 /// Whether `url` (the `https://` form `handle_intercepted_request` builds)
@@ -1025,13 +1042,14 @@ fn dials_websocket_direct(patterns: &[String], url: &str) -> bool {
 /// `upstream_proxy`); on its `101` the client gets the server's handshake
 /// headers and the two connections are joined byte for byte. Frames are never
 /// parsed, so any subprotocol or extension passes untouched. A refusal (an auth
-/// failure, a `426`) reaches the client as the server sent it.
-async fn tunnel_websocket(
-    mut req: Request<()>,
-    url: String,
-    ws_clients: Arc<WsClients>,
+/// failure, a `426`) reaches the client as the server sent it, and leaves `req`
+/// good for another attempt.
+pub(crate) async fn tunnel_websocket(
+    req: &mut Request<()>,
+    url: &str,
+    ws_clients: &WsClients,
 ) -> Response<ProxyBody> {
-    let ws_client = if dials_websocket_direct(&ws_clients.direct_urls, &url) {
+    let ws_client = if dials_websocket_direct(&ws_clients.direct_urls, url) {
         info!(
             "Tunneling WebSocket {} (direct, not via upstream_proxy)",
             url
@@ -1046,7 +1064,7 @@ async fn tunnel_websocket(
         hyper::header::ACCEPT_ENCODING,
         hyper::header::CONTENT_LENGTH,
     ];
-    let mut upstream = ws_client.request(req.method().clone(), &url);
+    let mut upstream = ws_client.request(req.method().clone(), url);
     for (k, v) in req.headers() {
         if !skipped.contains(k) {
             upstream = upstream.header(k.clone(), v.clone());
@@ -1088,7 +1106,8 @@ async fn tunnel_websocket(
         }
     };
     // Resolves once hyper has written our `101`, so it's awaited off this task.
-    let client_side = hyper::upgrade::on(&mut req);
+    let client_side = hyper::upgrade::on(req);
+    let url = url.to_string();
     tokio::spawn(async move {
         match client_side.await {
             Ok(io) => {
@@ -1156,7 +1175,7 @@ async fn handle_intercepted_request(
     // leave the connections unjoined. After Map Local, so a rule can still
     // answer a socket URL. The handshake is always a GET, so no body is dropped.
     if parts.method == Method::GET && is_websocket_upgrade(&parts.headers) {
-        return Ok(tunnel_websocket(Request::from_parts(parts, ()), url, ws_clients).await);
+        return Ok(tunnel_websocket(&mut Request::from_parts(parts, ()), &url, &ws_clients).await);
     }
 
     // Gemini API (opencode @ai-sdk/google) via MITM of the default Google host.
@@ -1879,20 +1898,18 @@ mod tests {
             }
         });
 
-        let clients = WsClients::new(&ProxyConfig::default()).unwrap();
-        // `proxied` would pick up an `HTTP_PROXY` from the shell running the tests.
-        let clients = Arc::new(WsClients {
-            proxied: clients.direct.clone(),
-            ..clients
-        });
+        let clients = Arc::new(WsClients::for_tests());
         let (mut client, server) = tokio::io::duplex(4096);
         tokio::spawn(
             http1::Builder::new()
                 .serve_connection(
                     TokioIo::new(server),
                     service_fn(move |req: Request<Incoming>| {
-                        let reply = tunnel_websocket(req.map(|_| ()), url.clone(), clients.clone());
-                        async move { Ok::<_, hyper::Error>(reply.await) }
+                        let (url, clients) = (url.clone(), clients.clone());
+                        async move {
+                            let mut req = req.map(|_| ());
+                            Ok::<_, hyper::Error>(tunnel_websocket(&mut req, &url, &clients).await)
+                        }
                     }),
                 )
                 .with_upgrades(),

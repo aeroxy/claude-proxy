@@ -14,7 +14,7 @@ A local HTTPS MITM proxy, API translator, and aggregator for Claude, Gemini, and
 - **Gemini for opencode**: serves the native Gemini API (`/v1beta/models…`) for opencode's `@ai-sdk/google`, routing each model to the `gemini-cli` or `antigravity` upstream, with `login` for each (see [Gemini models for opencode](#gemini-models-for-opencode-ai-sdkgoogle) below and [wiki/gemini-providers.md](https://github.com/aeroxy/claude-proxy/blob/master/wiki/gemini-providers.md))
 - **Anthropic API**: serves `POST /v1/messages` (+ `count_tokens`) so Claude Code / the Anthropic SDK can drive the same `gemini-cli`/`antigravity` models by a provider-prefixed model name; MITM of `api.anthropic.com` is prefix-gated so normal Claude usage passes through untouched (see [Anthropic API](#anthropic-api-v1messages-for-claude-code--the-anthropic-sdk) below)
 - **Gemini Enterprise seat**: serves the Antigravity coding plan entitled by a Gemini Enterprise licence, over the `businessaicode` API as a fourth provider prefix (`aicode/<experience>`) on both surfaces, borrowing your `gemini-cli` credential; the licence's project, region and tier are discovered from `:fetchLicenses` (see [wiki/gemini-providers.md](https://github.com/aeroxy/claude-proxy/blob/master/wiki/gemini-providers.md))
-- **Claude subscription passthrough**: serves `POST /v1/messages` against the **real** Anthropic API using your Claude Code OAuth credential from the **macOS Keychain** (or `~/.claude/.credentials.json` on Linux) — so any Anthropic-API client can use your Claude subscription without an `sk-ant-api…` billing key (see [Claude subscription passthrough](#claude-subscription-passthrough-v1messages-from-your-keychain) below and [wiki/claude-oauth.md](https://github.com/aeroxy/claude-proxy/blob/master/wiki/claude-oauth.md))
+- **Claude subscription passthrough**: serves `POST /v1/messages` against the **real** Anthropic API using your Claude Code OAuth credential from the **macOS Keychain** (or `~/.claude/.credentials.json` on Linux) — so any Anthropic-API client can use your Claude subscription without an `sk-ant-api…` billing key (see [Claude subscription passthrough](#claude-subscription-passthrough-v1messages-from-your-keychain) below and [wiki/claude-oauth.md](https://github.com/aeroxy/claude-proxy/blob/master/wiki/claude-oauth.md)). Also exposes Claude Code's voice dictation as a local speech-to-text WebSocket (see [Speech to text](#speech-to-text-over-a-websocket))
 - **OpenAI aggregator**: serves `POST /v1/chat/completions` and fans it out to multiple OpenAI-compatible backends (configured under `[[openai]]`), routing by a provider prefix on the model — a near-pure passthrough, no format translation (see [OpenAI aggregator](#openai-aggregator-v1chatcompletions) below)
 - **Cline provider**: serves `POST /v1/chat/completions` against Cline's own API with your Cline account, as a `cline/` model prefix — reusing the `cline` CLI's existing login if you have one, or `claude-proxy login cline` if you don't; MITM of `api.cline.bot` is prefix-gated so your real `cline` CLI passes through untouched (see [Cline provider](#cline-provider-v1chatcompletions) below and [wiki/cline.md](https://github.com/aeroxy/claude-proxy/blob/master/wiki/cline.md))
 - **CORS**: the origin-mode endpoints (`http://127.0.0.1:7777/…`) answer browser pages on any origin, so a web app at `https://example.com` or `http://localhost:3000` can `fetch` them directly (a public site also needs Chrome's Local Network Access permission)
@@ -337,6 +337,35 @@ Note this uses a subscription credential from a client that isn't Claude Code, w
 outside Anthropic's intended use of it. See
 [wiki/claude-oauth.md](https://github.com/aeroxy/claude-proxy/blob/master/wiki/claude-oauth.md)
 for the full disguise, config, and verification steps.
+
+### Speech to text over a WebSocket
+
+With the same `[claude_oauth]` table, the proxy also exposes Claude Code's voice dictation at
+`ws://127.0.0.1:7777/claude_code/speech_to_text/voice_stream`. Send raw audio, get the
+transcript back while you're still talking. The proxy adds the credential and the headers, so
+the client needs neither, and a web page can connect too. An API key doesn't work for this:
+Anthropic only accepts a Claude Code login here.
+
+```js
+// ffmpeg -i hello.wav -f s16le -ar 16000 -ac 1 hello.pcm && node stt.mjs hello.pcm
+import { readFileSync } from "node:fs";
+
+const ws = new WebSocket("ws://127.0.0.1:7777/claude_code/speech_to_text/voice_stream?language=en");
+ws.onopen = () => {
+  const pcm = readFileSync(process.argv[2]);
+  for (let i = 0; i < pcm.length; i += 3200) ws.send(pcm.subarray(i, i + 3200)); // 100 ms each
+  ws.send(JSON.stringify({ type: "CloseStream" }));
+};
+ws.onmessage = ({ data }) => console.log(data);
+```
+
+- Audio goes up as binary messages: 16-bit little-endian PCM, 16 kHz, mono. Set `encoding`,
+  `sample_rate`, `channels` or `language` in the query to change that. Anything you leave out
+  gets Claude Code's own value.
+- Each `TranscriptText` message holds the whole transcript so far, so replace the previous one
+  rather than appending.
+- `{"type":"CloseStream"}` means you're done: the rest of the transcript arrives, then the
+  socket closes.
 
 ## OpenAI aggregator (`/v1/chat/completions`)
 

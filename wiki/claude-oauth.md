@@ -16,6 +16,7 @@ inference.
 | [src/claude_oauth/mod.rs](../src/claude_oauth/mod.rs) | Routing gate (`routes`), upstream POST, 401-retry, buffered + SSE passthrough, Anthropic error envelope |
 | [src/claude_oauth/creds.rs](../src/claude_oauth/creds.rs) | Keychain/file read, expiry check, refresh, merged write-back |
 | [src/claude_oauth/disguise.rs](../src/claude_oauth/disguise.rs) | All request shaping — pure functions, unit-tested |
+| [src/claude_oauth/voice.rs](../src/claude_oauth/voice.rs) | The voice dictation WebSocket: path, query defaults, handshake headers, 401-retry |
 
 ## Credentials
 
@@ -336,6 +337,56 @@ model; `context-1m-2025-08-07` is the one that matters most, since without it a
 trimmed to the allowlist; the system-prompt disguise still applies, because the
 OAuth gate applies to every route.
 
+## Voice streaming
+
+`ws://127.0.0.1:7777/claude_code/speech_to_text/voice_stream` serves the socket
+behind Claude Code's voice dictation,
+`wss://api.anthropic.com/api/ws/speech_to_text/voice_stream`. `voice::handle`
+rebuilds the handshake, then `proxy::tunnel_websocket` joins the two connections
+as it does for a MITM'd socket, so `upstream_proxy` and `no_mitm_websockets`
+(matched on the `wss://api.anthropic.com/…` URL) apply here too. Frames are never
+parsed.
+
+**Origin mode only.** Over MITM the real CLI opens this socket itself, with its
+own credential, and is left alone. In the plain-HTTP branch the route comes right
+after Map Local, before anything reads a body.
+
+**Query.** The client's parameters win, and the CLI's fill in the rest:
+`encoding=linear16&sample_rate=16000&channels=1&endpointing_ms=300&utterance_end_ms=1000&language=en&use_conversation_engine=true`.
+With no query at all the endpoint closes the socket (`query.encoding: Field
+required`, close 1003). With only the format and the language it sends the final
+text and no partial transcripts.
+
+**Headers.** An allowlist, compared with a real handshake from Claude Code 2.1.347
+in VS Code:
+
+| Header | Source |
+| --- | --- |
+| `connection`, `upgrade`, `sec-websocket-*` | The client's |
+| `authorization` | The stored credential, refreshed and retried once on a `401` |
+| `user-agent` | The same as on `/v1/messages`, from `entrypoint` and the versions |
+| `anthropic-client-platform` | From `entrypoint`: `cli` → `claude_code_cli`, `claude-vscode` → `claude_code_vscode`, anything else → `claude_code_sdk` |
+| `x-app: cli`, `accept: */*` | Fixed |
+| `x-config-keyterms` | The client's, else the CLI's fixed list of words to favor. The CLI also adds the project folder and branch name, which the proxy can't know for its client |
+
+Everything else is dropped. For `origin` that's required: the endpoint answers a
+web page's with `ws_origin_not_allowed`. So any page open in a browser can use the
+socket through the proxy, as it already can `/v1/messages` through CORS.
+
+**What the endpoint accepts.** Only a Claude Code login. An expired or made-up
+OAuth token is a plain HTTP `401`, which is what makes the retry possible. An API
+key gets a `101` like any other handshake, then `account_session_invalid` and close
+1008, even with the CLI's headers. So a `101` alone doesn't prove the credential
+was accepted; the first message does.
+
+**Replies of our own.** `404` without a `[claude_oauth]` table, `426` for anything
+but a WebSocket handshake, `401` when there's no usable credential.
+
+**Messages.** Binary frames of audio go up, and `{"type":"CloseStream"}` ends the
+stream. Down come `TranscriptText` (its `data` is the whole transcript so far, not
+a delta), `TranscriptEndpoint`, then `TranscriptStreamEnd` and close 1000. Audio
+can be sent faster than real time: 3.5 s of it was transcribed in 0.8 s.
+
 ## Config
 
 Every field has a working default, so an empty `[claude_oauth]` table is a
@@ -411,6 +462,11 @@ curl -s localhost:7777/v1/messages -H 'content-type: application/json' \
 curl -s localhost:7777/v1/messages -H 'content-type: application/json' \
   -H 'anthropic-beta: fast-mode-2026-02-01' \
   -d '{"model":"claude-opus-5","max_tokens":16,"speed":"fast","messages":[{"role":"user","content":"hi"}]}'
+
+# 10. Voice. Run the README's client with a short recording: expect growing
+#     `TranscriptText` messages, then `TranscriptStreamEnd` with "outcome":"ok".
+#     A page's Origin must not matter. Without the upgrade headers, expect 426.
+curl -si localhost:7777/claude_code/speech_to_text/voice_stream | head -1
 ```
 
 ## Deliberately not built
