@@ -1,6 +1,7 @@
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Body as HttpBody, Bytes, Frame, Incoming};
+use hyper::http::uri::Authority;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::upgrade::Upgraded;
@@ -616,37 +617,37 @@ async fn handle_request(
     cline: Arc<crate::config::ClineConfig>,
 ) -> Result<Response<ProxyBody>, hyper::Error> {
     if req.method() == Method::CONNECT {
-        let authority = req.uri().authority().cloned();
-        let host = authority
-            .as_ref()
-            .map(|auth| auth.host().to_string())
-            .unwrap_or_default();
+        let Some(authority) = req.uri().authority().cloned() else {
+            return Ok(Response::builder()
+                .status(400)
+                .body(full_body(Bytes::from("CONNECT needs a host:port")))
+                .unwrap());
+        };
         // A `no_mitm_hosts` match is relayed untouched: TLS is never terminated,
         // so nothing below this point sees the traffic.
-        let relay_to = authority
-            .filter(|_| no_mitm_hosts.iter().any(|p| wildcard_match(p, &host)))
-            .map(|auth| auth.to_string());
+        let relay = no_mitm_hosts
+            .iter()
+            .any(|p| wildcard_match(p, authority.host()));
 
         tokio::spawn(async move {
             match hyper::upgrade::on(&mut req).await {
                 Ok(upgraded) => {
-                    let result = match relay_to {
-                        Some(addr) => relay_tunnel(upgraded, &addr).await,
-                        None => {
-                            handle_connect(
-                                upgraded,
-                                ca,
-                                host,
-                                client,
-                                ws_clients,
-                                map_local,
-                                gemini,
-                                compress,
-                                claude_oauth,
-                                cline,
-                            )
-                            .await
-                        }
+                    let result = if relay {
+                        relay_tunnel(upgraded, authority.as_str()).await
+                    } else {
+                        handle_connect(
+                            upgraded,
+                            ca,
+                            authority,
+                            client,
+                            ws_clients,
+                            map_local,
+                            gemini,
+                            compress,
+                            claude_oauth,
+                            cline,
+                        )
+                        .await
                     };
                     if let Err(e) = result {
                         error!("Error handling CONNECT: {}", e);
@@ -898,7 +899,7 @@ async fn handle_request(
 async fn handle_connect(
     upgraded: Upgraded,
     ca: Arc<CaCert>,
-    host: String,
+    authority: Authority,
     client: Arc<Client>,
     ws_clients: Arc<WsClients>,
     map_local: Arc<Vec<MapLocalRule>>,
@@ -907,7 +908,7 @@ async fn handle_connect(
     claude_oauth: Arc<Option<crate::config::ClaudeOAuthConfig>>,
     cline: Arc<crate::config::ClineConfig>,
 ) -> anyhow::Result<()> {
-    let (cert, key) = generate_leaf_cert(&ca, &host)?;
+    let (cert, key) = generate_leaf_cert(&ca, authority.host())?;
 
     let mut server_config = ServerConfig::builder()
         .with_no_client_auth()
@@ -926,7 +927,7 @@ async fn handle_connect(
             service_fn(move |req| {
                 handle_intercepted_request(
                     req,
-                    host.clone(),
+                    authority.clone(),
                     Arc::clone(&client),
                     Arc::clone(&ws_clients),
                     Arc::clone(&map_local),
@@ -1106,9 +1107,18 @@ async fn tunnel_websocket(
     reply.body(full_body(Bytes::new())).unwrap()
 }
 
+/// The URL of an intercepted request. A port other than 443 is kept, so it's the
+/// one dialed and matched.
+fn intercepted_url(authority: &Authority, path: &str) -> String {
+    match authority.port_u16() {
+        Some(port) if port != 443 => format!("https://{}:{}{}", authority.host(), port, path),
+        _ => format!("https://{}{}", authority.host(), path),
+    }
+}
+
 async fn handle_intercepted_request(
     req: Request<Incoming>,
-    host: String,
+    authority: Authority,
     client: Arc<Client>,
     ws_clients: Arc<WsClients>,
     map_local: Arc<Vec<MapLocalRule>>,
@@ -1125,7 +1135,8 @@ async fn handle_intercepted_request(
         .map(|pq| pq.as_str())
         .unwrap_or("/");
 
-    let url = format!("https://{}{}", host, path);
+    let host = authority.host();
+    let url = intercepted_url(&authority, path);
     info!("Intercepted: {} {}", parts.method, url);
 
     if let Some(rule) = match_map_local(&map_local, &parts.method, &url) {
@@ -1817,6 +1828,14 @@ mod tests {
             ("connection", "upgraded"),
             ("upgrade", "websocket")
         ])));
+    }
+
+    #[test]
+    fn intercepted_url_keeps_a_port_other_than_443() {
+        let url = |authority| intercepted_url(&Authority::from_static(authority), "/a?b=1");
+        assert_eq!(url("h.test:443"), "https://h.test/a?b=1");
+        assert_eq!(url("h.test:8443"), "https://h.test:8443/a?b=1");
+        assert_eq!(url("[::1]:8443"), "https://[::1]:8443/a?b=1");
     }
 
     #[test]

@@ -57,7 +57,7 @@ Two filters, one specificity score.
 
 ### URL pattern
 
-Hand-rolled fnmatch in [`wildcard_match`](../src/interceptors.rs). `*` matches zero or more characters, `?` matches exactly one. The pattern is matched against the *whole* URL string (scheme + host + path + query) so users can be as specific or as broad as they like — `https://api.example.com/v1/foo` is exact, `*example.com*` is broad, `https://api.example.com/v1/*` covers a path prefix.
+Hand-rolled fnmatch in [`wildcard_match`](../src/interceptors.rs). `*` matches zero or more characters, `?` matches exactly one. The pattern is matched against the *whole* URL string (scheme + host + path + query, plus the port when it isn't 443) so users can be as specific or as broad as they like — `https://api.example.com/v1/foo` is exact, `*example.com*` is broad, `https://api.example.com/v1/*` covers a path prefix.
 
 DP table is `O(|pattern| × |url|)` — both well under a few hundred chars in practice. No regex crate added.
 
