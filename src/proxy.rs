@@ -1106,6 +1106,8 @@ pub(crate) async fn tunnel_websocket(
         }
     };
     // Resolves once hyper has written our `101`, so it's awaited off this task.
+    // Only past the refusals above: it takes the upgrade out of `req`, and a
+    // retry after that would get its `101` with nothing joined behind it.
     let client_side = hyper::upgrade::on(req);
     let url = url.to_string();
     tokio::spawn(async move {

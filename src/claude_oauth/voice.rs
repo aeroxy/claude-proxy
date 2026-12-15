@@ -298,6 +298,28 @@ mod tests {
         assert_eq!(headers["x-config-keyterms"], "Kubernetes");
     }
 
+    #[tokio::test]
+    async fn what_cant_be_served_is_refused_before_the_credential_is_read() {
+        let ws = WsClients::for_tests();
+        let cfg = ClaudeOAuthConfig::default();
+        let handshake = |method: Method| {
+            let mut req = Request::new(());
+            *req.method_mut() = method;
+            *req.headers_mut() = browser();
+            req
+        };
+
+        let resp = handle(handshake(Method::GET), &ws, None).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        for req in [Request::new(()), handshake(Method::POST)] {
+            let resp = handle(req, &ws, Some(&cfg)).await;
+            assert_eq!(resp.status(), StatusCode::UPGRADE_REQUIRED);
+            assert_eq!(resp.headers()[UPGRADE], "websocket");
+            assert_eq!(resp.headers()[CONNECTION], "upgrade");
+        }
+    }
+
     /// Runs [`connect`] with the token `old` against an upstream that refuses it
     /// and takes any other. Returns the reply's status and the tokens it was sent.
     async fn connect_with_old_token<F>(
