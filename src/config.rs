@@ -445,13 +445,20 @@ fn read_config_file(path: &Path, required: bool) -> Result<Option<ProxyConfig>, 
         .map_err(|e| format!("invalid config {}:\n{e}", path.display()))
 }
 
+/// Whether some `wss://` URL could match `pattern`, going by its text up to the
+/// first wildcard.
+fn can_match_wss(pattern: &str) -> bool {
+    let literal = pattern.split(['*', '?']).next().unwrap_or_default();
+    literal.starts_with("wss://") || "wss://".starts_with(literal)
+}
+
 /// Warn on a `no_mitm_websockets` pattern that can't match. Map Local takes the
 /// same URLs as `https://`, so that's the likely slip.
 fn validate_no_mitm_websockets(patterns: &[String]) {
     for pattern in patterns {
-        if !pattern.starts_with("wss://") && !pattern.starts_with(['*', '?']) {
+        if !can_match_wss(pattern) {
             warn!(
-                "no_mitm_websockets pattern '{}' doesn't start with `wss://`, so it matches nothing",
+                "no_mitm_websockets pattern '{}' isn't a `wss://` URL, so it matches nothing",
                 pattern
             );
         }
@@ -765,6 +772,16 @@ fn expand_tilde(path: PathBuf) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn can_match_wss_goes_by_the_text_before_a_wildcard() {
+        for ok in ["wss://h/*", "*voice*", "?ss://h/*", "w*s://h/*"] {
+            assert!(can_match_wss(ok), "{ok}");
+        }
+        for bad in ["https://h/*", "ws://h/*", "h.test/ws*"] {
+            assert!(!can_match_wss(bad), "{bad}");
+        }
+    }
 
     #[test]
     fn inject_cannot_smuggle_fields_the_surface_owns() {
