@@ -18,11 +18,12 @@ pub struct ProxyConfig {
     /// through `upstream_proxy`.
     #[serde(default)]
     pub no_mitm_hosts: Vec<String>,
-    /// WebSocket URLs (`wss://…`, wildcards as in Map Local) whose handshake is
-    /// dialed directly instead of through `upstream_proxy`. TLS is still
-    /// terminated here: the socket shares its host with traffic we intercept, and
-    /// its URL is only visible inside TLS. Its frames already pass untouched, so
-    /// this only keeps it away from a chained MITM, not from this proxy.
+    /// WebSocket URLs (`wss://…`, wildcards as in Map Local, matched with their
+    /// query string) whose handshake is dialed directly instead of through
+    /// `upstream_proxy`. TLS is still terminated here: the socket shares its host
+    /// with traffic we intercept, and its URL is only visible inside TLS. Its
+    /// frames already pass untouched, so this only keeps it away from a chained
+    /// MITM, not from this proxy.
     #[serde(default)]
     pub no_mitm_websockets: Vec<String>,
     /// PEM-encoded X.509 CA cert to use for MITM instead of the auto-generated one.
@@ -397,6 +398,7 @@ pub fn load_config(path_override: Option<PathBuf>) -> ProxyConfig {
                     }
                 }
                 validate_map_local(&config.map_local);
+                validate_no_mitm_websockets(&config.no_mitm_websockets);
                 validate_openai(&config.openai);
                 validate_compress(&config.compress);
                 validate_anthropic_model_map(&config.anthropic_model_map);
@@ -441,6 +443,19 @@ fn read_config_file(path: &Path, required: bool) -> Result<Option<ProxyConfig>, 
     toml::from_str(&text)
         .map(Some)
         .map_err(|e| format!("invalid config {}:\n{e}", path.display()))
+}
+
+/// Warn on a `no_mitm_websockets` pattern that can't match. Map Local takes the
+/// same URLs as `https://`, so that's the likely slip.
+fn validate_no_mitm_websockets(patterns: &[String]) {
+    for pattern in patterns {
+        if !pattern.starts_with("wss://") && !pattern.starts_with(['*', '?']) {
+            warn!(
+                "no_mitm_websockets pattern '{}' doesn't start with `wss://`, so it matches nothing",
+                pattern
+            );
+        }
+    }
 }
 
 fn validate_map_local(rules: &[MapLocalRule]) {

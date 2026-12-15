@@ -191,7 +191,7 @@ Hosts listed in `no_mitm_hosts` are never intercepted: their `CONNECT` is relaye
 no_mitm_hosts = ["mcp-proxy.anthropic.com"]
 ```
 
-A WebSocket can't be left out that way when it shares a host with traffic the proxy has to see. Claude Code's voice dictation opens `wss://api.anthropic.com/api/ws/speech_to_text/voice_stream`, on the same host as every API call. Its URL only shows once TLS is terminated, so the proxy always decrypts it. Its frames are already passed through untouched. What `no_mitm_websockets` changes is the route: a WebSocket whose URL matches one of its patterns (written as `wss://` URLs, with the same wildcards) is sent straight to the server instead of through `upstream_proxy`, so a chained Proxyman or mitmproxy never sees it. The rest of the host is intercepted as usual. It is a top-level key too.
+A WebSocket can't be left out that way when it shares a host with traffic the proxy has to see. Claude Code's voice dictation opens `wss://api.anthropic.com/api/ws/speech_to_text/voice_stream`, on the same host as every API call. Its URL only shows once TLS is terminated, so the proxy always decrypts it. Its frames are already passed through untouched. What `no_mitm_websockets` changes is the route: a WebSocket whose URL matches one of its patterns (written as `wss://` URLs, with the same wildcards) is sent straight to the server instead of through `upstream_proxy`, so a chained Proxyman or mitmproxy never sees it. The rest of the host is intercepted as usual. The pattern has to match the whole URL, query string included, so end it with `*` unless the URL never has one. It is a top-level key too.
 
 ```toml
 no_mitm_websockets = ["wss://api.anthropic.com/api/ws/*"]
