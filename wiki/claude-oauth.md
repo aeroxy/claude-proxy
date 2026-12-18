@@ -28,7 +28,9 @@ with a `401 authentication_error` naming `oauth_token` instead of falling back t
 the Keychain, which would quietly spend a different account than the one the
 config names. Two side effects: the startup log can't name the subscription, and
 `metadata.user_id` carries no `account_uuid`, which is only learned from a
-refresh (omitted, never faked). A blank value is treated as unset.
+refresh (omitted, never faked). A blank value is treated as unset; one that
+can't be a header value (a stray control character) gets the same `401` naming
+`oauth_token`, instead of the `502` a reqwest builder error would become.
 
 Without it, read in this order:
 

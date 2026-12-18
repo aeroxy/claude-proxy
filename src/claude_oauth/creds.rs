@@ -399,12 +399,21 @@ pub async fn ensure_fresh(
     rejected: Option<&str>,
 ) -> anyhow::Result<String> {
     if let Some(token) = &cfg.oauth_token {
-        // A plain `anyhow` error, so `token_failure` answers 401: the
-        // credential was refused, not the token endpoint unreachable.
-        if rejected.is_some() {
+        // Plain `anyhow` errors, so `token_failure` answers 401: the
+        // credential was refused or unusable, not the token endpoint unreachable.
+        if rejected == Some(token.as_str()) {
             anyhow::bail!(
                 "the API rejected `[claude_oauth] oauth_token`. It is never refreshed: \
                  replace it with a new one from `claude setup-token`"
+            );
+        }
+        // Left to reqwest, a stray control character becomes a builder error,
+        // which `/v1/messages` reports as a 502 upstream failure with nothing
+        // pointing at the config.
+        if reqwest::header::HeaderValue::from_str(token).is_err() {
+            anyhow::bail!(
+                "`[claude_oauth] oauth_token` can't be sent as a header value: check it \
+                 for a stray character"
             );
         }
         return Ok(token.clone());
@@ -869,6 +878,26 @@ mod tests {
         assert_eq!(
             ensure_fresh(&cfg, None).await.unwrap(),
             "sk-ant-oat01-configured"
+        );
+        // `rejected` means the token the API just refused, as on the Keychain
+        // path: a different one says nothing about the configured token.
+        assert_eq!(
+            ensure_fresh(&cfg, Some("sk-ant-oat01-other")).await.unwrap(),
+            "sk-ant-oat01-configured"
+        );
+    }
+
+    /// Trimming leaves a control character inside the value. Sent, it would be
+    /// a reqwest builder error, answered as a 502 that names nothing; refused
+    /// here it's a 401 that names the setting.
+    #[tokio::test]
+    async fn a_configured_token_that_cant_be_a_header_is_a_401_naming_it() {
+        let cfg = with_token("sk-ant-oat01-\u{7}pasted");
+        let err = ensure_fresh(&cfg, None).await.unwrap_err();
+        assert!(err.to_string().contains("oauth_token"), "{err}");
+        assert_eq!(
+            crate::oauth_util::token_failure(&err).0,
+            reqwest::StatusCode::UNAUTHORIZED
         );
     }
 
