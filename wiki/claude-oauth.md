@@ -20,7 +20,17 @@ inference.
 
 ## Credentials
 
-Read in this order:
+A configured `[claude_oauth] oauth_token` (a long-lived token from
+`claude setup-token`) replaces everything below: `creds::ensure_fresh` returns it
+as-is, neither store is read, and nothing is refreshed or written back, since it
+comes with no refresh token. A `401` on it is final. The retry path refuses it
+with a `401 authentication_error` naming `oauth_token` instead of falling back to
+the Keychain, which would quietly spend a different account than the one the
+config names. Two side effects: the startup log can't name the subscription, and
+`metadata.user_id` carries no `account_uuid`, which is only learned from a
+refresh (omitted, never faked). A blank value is treated as unset.
+
+Without it, read in this order:
 
 1. **macOS Keychain** — generic password, service `Claude Code-credentials`,
    account `$USER`. Read through the `security` CLI (no new dependency, no
@@ -406,6 +416,7 @@ cli_version      = "2.1.333"       # the user-agent, and cc_version (suffix comp
 entrypoint       = "cli"           # cc_entrypoint; pairs with the identity variant + UA suffix
 agent_sdk_version = "0.3.333"      # `agent-sdk/<v>` in the user-agent, non-cli entrypoints only
 write_back       = true            # merge refreshed tokens back into the Keychain
+# oauth_token    = "sk-ant-oat01-…" # `claude setup-token`; replaces the Keychain, never refreshed
 betas            = [ … ]           # anthropic-beta base; client betas follow
 
 [claude_oauth.model_map]           # aliases, applied after the prefix is stripped
@@ -473,6 +484,11 @@ curl -s localhost:7777/v1/messages -H 'content-type: application/json' \
 #     `TranscriptText` messages, then `TranscriptStreamEnd` with "outcome":"ok".
 #     A page's Origin must not matter. Without the upgrade headers, expect 426.
 curl -si localhost:7777/claude_code/speech_to_text/voice_stream | head -1
+
+# 11. A configured `oauth_token`. Startup logs `credential: [claude_oauth]
+#     oauth_token`. With a bogus value, case 1 comes back 401
+#     authentication_error naming `oauth_token`, the log shows the 401 retry
+#     but no refresh, and the Keychain is never read.
 ```
 
 ## Deliberately not built
@@ -481,7 +497,8 @@ curl -si localhost:7777/claude_code/speech_to_text/voice_stream | head -1
   code exchange at `platform.claude.com/v1/oauth/token` with Claude Code's public
   `client_id`) would reuse
   [oauth_util](../src/oauth_util.rs), but signing in with the `claude` CLI already
-  produces the credential this reads. Only needed on a machine without Claude Code.
+  produces the credential this reads, and a machine without Claude Code can use an
+  `oauth_token` from `claude setup-token` run elsewhere.
 - **A `/v1/models` listing.** Routing is prefix-based and never consults a catalog.
 - **Any translation layer.** If a non-Anthropic-shaped client needs to reach this,
   it should go through the existing OpenAI or Gemini surfaces instead.

@@ -138,7 +138,7 @@ pub async fn handle(
         headers.insert(CONNECTION, HeaderValue::from_static("upgrade"));
         return resp;
     }
-    let token = match creds::ensure_fresh(cfg.write_back, None).await {
+    let token = match creds::ensure_fresh(cfg, None).await {
         Ok(token) => token,
         Err(e) => return no_credential(e),
     };
@@ -154,7 +154,7 @@ pub async fn handle(
         }
     }
     connect(&mut req, &url, ws_clients, token, |rejected| async move {
-        creds::ensure_fresh(cfg.write_back, Some(&rejected)).await
+        creds::ensure_fresh(cfg, Some(&rejected)).await
     })
     .await
 }
@@ -178,7 +178,7 @@ where
     if resp.status() != StatusCode::UNAUTHORIZED {
         return resp;
     }
-    info!("claude-oauth: voice handshake got a 401; refreshing the token and retrying once");
+    info!("claude-oauth: voice handshake got a 401; getting a new token to retry once");
     match refresh(token)
         .await
         .and_then(|fresh| set_bearer(req, &fresh))

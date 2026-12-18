@@ -222,6 +222,15 @@ pub struct ClaudeOAuthConfig {
     /// invalidate the real Claude Code login.
     #[serde(default = "default_true")]
     pub write_back: bool,
+    /// A long-lived OAuth access token (`sk-ant-oat01-…`, from
+    /// `claude setup-token`) to use instead of the Claude Code credential in the
+    /// Keychain or `~/.claude/.credentials.json`. When set, that store is never
+    /// read, and the token is never refreshed or written back (`write_back` is
+    /// ignored): it has no refresh token, so an upstream `401` goes straight to
+    /// the client. For hosts with no Claude Code sign-in, such as a headless
+    /// server.
+    #[serde(default)]
+    pub oauth_token: Option<String>,
     /// Raw JSON object merged into the request body before forwarding. Escape
     /// hatch for CLI-fidelity fields we deliberately don't inject
     /// (`context_management`, `output_config`, …). Client-supplied values win.
@@ -303,6 +312,7 @@ impl Default for ClaudeOAuthConfig {
             betas: default_betas(),
             model_map: HashMap::new(),
             write_back: true,
+            oauth_token: None,
             inject: HashMap::new(),
         }
     }
@@ -701,7 +711,18 @@ fn validate_claude_oauth(cfg: &mut ClaudeOAuthConfig) {
         );
         cfg.betas.insert(0, MANDATORY_BETA.to_string());
     }
-    if !cfg.write_back {
+    // A pasted token often carries a trailing newline, and a blank one is a
+    // mistake, not a credential: send it and every request is a 401 instead of
+    // falling back to the Keychain the user can see working.
+    if let Some(token) = cfg.oauth_token.take() {
+        let token = token.trim();
+        if token.is_empty() {
+            warn!("[claude_oauth] `oauth_token` is empty; using the Claude Code credential instead");
+        } else {
+            cfg.oauth_token = Some(token.to_string());
+        }
+    }
+    if !cfg.write_back && cfg.oauth_token.is_none() {
         warn!(
             "[claude_oauth] write_back = false: refreshed tokens stay in memory. Anthropic rotates \
              the refresh token, so the Keychain copy may eventually stop working and Claude Code \
@@ -862,6 +883,22 @@ mod tests {
         cfg.prefix = "   ".into();
         validate_claude_oauth(&mut cfg);
         assert_eq!(cfg.prefix, default_claude_prefix());
+    }
+
+    /// The token becomes a header value verbatim, so a pasted trailing newline
+    /// must go; a blank one is treated as unset rather than sent.
+    #[test]
+    fn oauth_token_is_trimmed_and_a_blank_one_is_unset() {
+        let mut cfg: ClaudeOAuthConfig =
+            toml::from_str("oauth_token = \"  sk-ant-oat01-abc\\n\"").unwrap();
+        validate_claude_oauth(&mut cfg);
+        assert_eq!(cfg.oauth_token.as_deref(), Some("sk-ant-oat01-abc"));
+
+        cfg.oauth_token = Some("   ".into());
+        validate_claude_oauth(&mut cfg);
+        assert_eq!(cfg.oauth_token, None);
+
+        assert_eq!(ClaudeOAuthConfig::default().oauth_token, None);
     }
 
     #[test]

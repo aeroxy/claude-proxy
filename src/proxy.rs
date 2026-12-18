@@ -463,7 +463,14 @@ pub async fn run_proxy_with_listener(
     }
 
     let claude_oauth = Arc::new(config.claude_oauth.clone());
-    if let Some(cfg) = claude_oauth.as_ref() {
+    if let Some(cfg) = (*claude_oauth).as_ref().filter(|c| c.oauth_token.is_some()) {
+        // Nothing to read: the configured token is the credential, and it says
+        // nothing about the subscription behind it.
+        info!(
+            "Claude subscription passthrough ready (prefix: {}/, credential: [claude_oauth] oauth_token, unprefixed origin: {})",
+            cfg.prefix, cfg.serve_unprefixed
+        );
+    } else if let Some(cfg) = claude_oauth.as_ref() {
         // `load_blocking` even here: it shells out to `security`, and this runs on
         // the runtime just before the accept loop starts.
         match crate::claude_oauth::creds::load_blocking().await {

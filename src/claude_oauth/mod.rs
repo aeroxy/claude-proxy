@@ -401,7 +401,7 @@ async fn handle(
     // `?beta=true` is what the CLI sends on this route.
     let url = format!("{UPSTREAM_BASE}{path}?beta=true");
 
-    let mut token = match creds::ensure_fresh(cfg.write_back, None).await {
+    let mut token = match creds::ensure_fresh(cfg, None).await {
         Ok(t) => t,
         Err(e) => {
             let (status, kind) = token_failure(&e);
@@ -453,10 +453,10 @@ async fn handle(
     // already replaced it, use theirs" — without it, a token another process
     // rotated in before this request even started would still cost a refresh.
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-        info!("claude-oauth: upstream 401; refreshing the token and retrying once");
+        info!("claude-oauth: upstream 401; getting a new token to retry once");
         // Bound the borrow of `token` to this statement so the arm below can
         // reassign it.
-        let refreshed = creds::ensure_fresh(cfg.write_back, Some(&token)).await;
+        let refreshed = creds::ensure_fresh(cfg, Some(&token)).await;
         match refreshed {
             Ok(fresh) => {
                 token = fresh;
@@ -475,7 +475,7 @@ async fn handle(
                 let (status, kind) = token_failure(&e);
                 return error_response(
                     status,
-                    &format!("Token refresh after 401 failed: {e}"),
+                    &format!("Upstream 401, and no new token to retry with: {e}"),
                     kind,
                 );
             }

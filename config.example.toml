@@ -97,6 +97,13 @@ agent_sdk_version = "0.3.333"
 # preserves mcpOAuth / pluginSecrets / organizationUuid.
 write_back = true
 
+# A long-lived OAuth token from `claude setup-token`, used instead of the Claude
+# Code credential above, for a machine with no Claude Code sign-in. The Keychain
+# and credentials file are then never read, and the token is never refreshed or
+# written back (write_back is ignored): when it expires or is revoked, clients
+# get a 401 until you replace it.
+# oauth_token = "sk-ant-oat01-..."
+
 # The start of the `anthropic-beta` header, sent in this order on every request
 # and followed by the client's own betas (deduped). A beta the API doesn't
 # recognize gets the API's own 400, as it would sent direct. A value here ending

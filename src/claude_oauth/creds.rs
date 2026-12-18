@@ -11,6 +11,10 @@
 //! 2. **`~/.claude/.credentials.json`** — same JSON shape, used on platforms
 //!    without a Keychain.
 //!
+//! A `[claude_oauth] oauth_token` (from `claude setup-token`) overrides both:
+//! [`ensure_fresh`] returns it without reading either store, and since it has no
+//! refresh token, nothing here ever refreshes or writes it.
+//!
 //! Shape (other top-level keys — `mcpOAuth`, `pluginSecrets`,
 //! `organizationUuid` — exist and must survive a write-back):
 //!
@@ -30,6 +34,8 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tracing::{debug, info, warn};
+
+use crate::config::ClaudeOAuthConfig;
 
 /// Token endpoint the CLI uses.
 const TOKEN_ENDPOINT: &str = "https://platform.claude.com/v1/oauth/token";
@@ -384,7 +390,25 @@ struct AccountField {
 /// pass the access token the API just refused, which is what lets this tell
 /// "nobody has fixed this yet, refresh" apart from "someone already replaced it,
 /// use theirs" (see [`stored_token_is_usable`]).
-pub async fn ensure_fresh(write_back: bool, rejected: Option<&str>) -> anyhow::Result<String> {
+///
+/// A configured `oauth_token` replaces all of that: it's returned as-is, the
+/// store is never read, and a retry is refused rather than falling back to the
+/// Keychain, which would quietly spend a different account than the one named.
+pub async fn ensure_fresh(
+    cfg: &ClaudeOAuthConfig,
+    rejected: Option<&str>,
+) -> anyhow::Result<String> {
+    if let Some(token) = &cfg.oauth_token {
+        // A plain `anyhow` error, so `token_failure` answers 401: the
+        // credential was refused, not the token endpoint unreachable.
+        if rejected.is_some() {
+            anyhow::bail!(
+                "the API rejected `[claude_oauth] oauth_token`. It is never refreshed: \
+                 replace it with a new one from `claude setup-token`"
+            );
+        }
+        return Ok(token.clone());
+    }
     // Off the executor: `load` runs a `security` subprocess and/or reads a file,
     // and this is on the request path for every generation.
     let cred = load_effective().await.ok_or_else(|| {
@@ -507,7 +531,7 @@ pub async fn ensure_fresh(write_back: bool, rejected: Option<&str>) -> anyhow::R
         ),
     }
 
-    if write_back {
+    if cfg.write_back {
         let access = refreshed.access_token.clone();
         let source = cred.source.clone();
         let _ = tokio::task::spawn_blocking(move || {
@@ -828,6 +852,40 @@ mod tests {
             .expect("a refresh token alone is usable");
         assert_eq!(cred.refresh_token, "ref-a");
         assert_eq!(cred.source, Source::Keychain);
+    }
+
+    fn with_token(token: &str) -> ClaudeOAuthConfig {
+        ClaudeOAuthConfig {
+            oauth_token: Some(token.into()),
+            ..ClaudeOAuthConfig::default()
+        }
+    }
+
+    /// Returned as configured, whatever the Keychain holds: on this path the
+    /// store is never read, so there is no expiry to check and nothing to refresh.
+    #[tokio::test]
+    async fn a_configured_token_is_used_as_is() {
+        let cfg = with_token("sk-ant-oat01-configured");
+        assert_eq!(
+            ensure_fresh(&cfg, None).await.unwrap(),
+            "sk-ant-oat01-configured"
+        );
+    }
+
+    /// A refused configured token has nothing to recover with. It must not fall
+    /// back to the Keychain (a different account than the one named), and the
+    /// client must see a 401, not a 502 that reads as a transient outage.
+    #[tokio::test]
+    async fn a_rejected_configured_token_is_a_401_with_no_fallback() {
+        let cfg = with_token("sk-ant-oat01-configured");
+        let err = ensure_fresh(&cfg, Some("sk-ant-oat01-configured"))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("oauth_token"), "{err}");
+        assert_eq!(
+            crate::oauth_util::token_failure(&err).0,
+            reqwest::StatusCode::UNAUTHORIZED
+        );
     }
 
     #[test]

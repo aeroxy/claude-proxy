@@ -121,7 +121,7 @@ store is in the same place as on macOS:
 
 | Credential | Location | On a new machine |
 |---|---|---|
-| Claude subscription | `~/.claude/.credentials.json` | Sign in to `claude` there. Don't copy the file: Anthropic rotates the refresh token, so two machines sharing one copy sign each other out. |
+| Claude subscription | `~/.claude/.credentials.json` | Sign in to `claude` there, or run `claude setup-token` anywhere and set `[claude_oauth] oauth_token`. Don't copy the file: Anthropic rotates the refresh token, so two machines sharing one copy sign each other out. |
 | `gemini-cli`, `antigravity`, `aicode` | `~/.config/claude-proxy/auths/`, `~/.cli-proxy-api/` | Copy the files, or `claude-proxy login gemini --no-browser` (likewise `login antigravity`) |
 | Cline | `~/.cline/data/settings/providers.json`, then `~/.config/claude-proxy/auths/cline-*.json` | `claude-proxy login cline`. Don't copy: Cline rotates refresh tokens too. |
 | Vertex (gcloud ADC) | `~/.config/gcloud/application_default_credentials.json` | Copy the file, or `claude-proxy login vertex --no-browser` |
@@ -332,6 +332,15 @@ Your own `system` prompt is preserved verbatim — the proxy prepends the two sy
 real `claude-cli` sends (Anthropic only honors an OAuth credential when the request looks
 like Claude Code) and yours follows them. Tokens are refreshed automatically and merged back
 into the Keychain item (or that file), leaving your MCP logins and other keys intact.
+
+On a machine with no Claude Code sign-in, run `claude setup-token` (anywhere) and put the
+token in the config instead. It's used as-is: never refreshed, so when it expires or is
+revoked, clients get a `401` until you replace it.
+
+```toml
+[claude_oauth]
+oauth_token = "sk-ant-oat01-..."
+```
 
 Note this uses a subscription credential from a client that isn't Claude Code, which is
 outside Anthropic's intended use of it. See
