@@ -569,7 +569,9 @@ pub fn resolve_port(cli_port: Option<u16>, cfg: &ProxyConfig) -> u16 {
 fn validate_aicode(cfg: &mut AicodeConfig) {
     validate_licence_overrides("[aicode]", &mut cfg.region, &mut cfg.project);
     if let Some(models) = &mut cfg.models {
-        if models.account_email.trim().is_empty() {
+        // Trimmed like `[antigravity] account_email`, so the two selectors read alike.
+        models.account_email = models.account_email.trim().to_string();
+        if models.account_email.is_empty() {
             warn!(
                 "[aicode.models] account_email is empty; ignoring the table and listing the seat holder's catalogue"
             );
@@ -963,7 +965,7 @@ mod tests {
     #[test]
     fn aicode_models_table_parses_and_is_validated_like_the_seat_overrides() {
         let mut cfg: AicodeConfig = toml::from_str(
-            "project = \"seat-proj\"\n[models]\naccount_email = \"me@example.com\"\nproject = \"my/proj\"\nregion = \"us.evil\"\nuser_tier = \"gcp-ge-plus-tier\"",
+            "project = \"seat-proj\"\n[models]\naccount_email = \" me@example.com \"\nproject = \"my/proj\"\nregion = \"us.evil\"\nuser_tier = \"gcp-ge-plus-tier\"",
         )
         .unwrap();
         validate_aicode(&mut cfg);
