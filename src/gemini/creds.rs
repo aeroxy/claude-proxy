@@ -535,10 +535,17 @@ fn select_account(
     accounts: Vec<Account>,
     choice: Choice<'_>,
 ) -> Result<Account, AccountError> {
-    let mut mine: Vec<Account> = accounts
-        .into_iter()
-        .filter(|a| a.provider == provider)
-        .collect();
+    // One login stored in both auth dirs (ours and CLIProxyAPI's) is one
+    // account, not a choice between two: keep the first found, which is the
+    // earlier dir's. Either file spends the same account. A credential with no
+    // email can't be told apart from another, so it is never folded.
+    let mut mine: Vec<Account> = Vec::new();
+    for a in accounts.into_iter().filter(|a| a.provider == provider) {
+        let seen = !a.email.is_empty() && mine.iter().any(|m| m.email.eq_ignore_ascii_case(&a.email));
+        if !seen {
+            mine.push(a);
+        }
+    }
     match choice {
         Choice::First => {
             if mine.is_empty() {
@@ -774,6 +781,22 @@ mod tests {
             select_account(ANTIGRAVITY, vec![acct(GEMINI_CLI, "g@example.com")], Choice::Email(None)),
             Err(AccountError::NoCredential)
         ));
+    }
+
+    /// The same login in both auth dirs is one account, so it needs no `account_email`, and the earlier dir's file is the one used.
+    #[test]
+    fn one_login_in_both_dirs_is_one_account() {
+        let mut ours = acct(ANTIGRAVITY, "me@example.com");
+        ours.file_path = PathBuf::from("auths/antigravity-me@example.com.json");
+        let mut theirs = acct(ANTIGRAVITY, "Me@Example.com");
+        theirs.file_path = PathBuf::from("cli-proxy-api/antigravity-me@example.com.json");
+        let hit = select_account(ANTIGRAVITY, vec![ours, theirs], Choice::Email(None)).unwrap();
+        assert_eq!(hit.file_path, PathBuf::from("auths/antigravity-me@example.com.json"));
+
+        // Two with no email may be two accounts, so they stay a refused choice.
+        let err = select_account(ANTIGRAVITY, vec![acct(ANTIGRAVITY, ""), acct(ANTIGRAVITY, "")], Choice::Email(None))
+            .unwrap_err();
+        assert!(matches!(err, AccountError::Selection(_)), "{err:?}");
     }
 
     /// `gemini-cli` keeps its historical first-found behaviour.
