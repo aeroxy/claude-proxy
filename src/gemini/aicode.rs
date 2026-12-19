@@ -271,7 +271,7 @@ pub fn cause_chain(e: &(dyn std::error::Error + 'static)) -> String {
 /// field the `gemini-cli` provider reads would break plain `gemini-cli/*`
 /// requests in a way that outlives the process.
 ///
-/// And deliberately not [`creds::pick_account`]: that takes the first match
+/// And deliberately not [`creds::Choice::First`]: that takes the first match
 /// from an unsorted `read_dir` walk across both auth dirs. With one credential
 /// that's correct; with two it's whichever file the filesystem happens to
 /// yield, which can differ between machines and between runs. Picking wrong is

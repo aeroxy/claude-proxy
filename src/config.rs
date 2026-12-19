@@ -73,6 +73,19 @@ pub struct ProxyConfig {
     /// discovered from `:fetchLicenses`. See [`crate::gemini::aicode`].
     #[serde(default)]
     pub aicode: Option<AicodeConfig>,
+    /// `antigravity/*` account selection. See [`AntigravityConfig`].
+    #[serde(default)]
+    pub antigravity: AntigravityConfig,
+}
+
+/// `[antigravity]` - which stored `antigravity` credential serves `antigravity/*`.
+/// With one credential on disk nothing is needed. With several, the choice is
+/// refused unless this names one, because the scan order is a filesystem walk:
+/// picking by position would spend a different account from one run to the next.
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct AntigravityConfig {
+    #[serde(default)]
+    pub account_email: Option<String>,
 }
 
 /// `[aicode]` — every field is an override for something the proxy can
@@ -443,6 +456,13 @@ pub fn load_config(path_override: Option<PathBuf>) -> ProxyConfig {
                 if let Some(aicode) = &mut config.aicode {
                     validate_aicode(aicode);
                 }
+                // Blank counts as unset, like a blank `oauth_token`.
+                config.antigravity.account_email = config
+                    .antigravity
+                    .account_email
+                    .take()
+                    .map(|e| e.trim().to_string())
+                    .filter(|e| !e.is_empty());
                 // Collected first: `validate_cline` takes `&mut config.cline`,
                 // which rules out borrowing `config.openai` alongside it.
                 let openai_names: Vec<String> =

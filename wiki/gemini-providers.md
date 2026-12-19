@@ -220,6 +220,17 @@ auth_dirs = ["~/.config/claude-proxy/auths", "~/.cli-proxy-api"]
 models_file = "~/.config/claude-proxy/models.json"
 ```
 
+### More than one antigravity account
+
+`login antigravity` writes `antigravity-<email>.json`, so a second login adds a file rather than replacing the first. Which one serves `antigravity/*` is chosen by `[antigravity] account_email`:
+
+```toml
+[antigravity]
+account_email = "you@example.com"
+```
+
+With one credential on disk it is not needed. With several and no `account_email`, the request is refused with a 401 naming the accounts found, because the credential scan is an unsorted directory walk (`creds::select_account`, `Choice::Email`) and picking by position would spend a different account from one run to the next. A configured email that no credential has is refused the same way, never substituted. It applies to every surface that serves `antigravity/*` (`/v1beta`, `/v1/messages`, `/v1/chat/completions`) and to the antigravity half of `GET /v1beta/models`. `gemini-cli` has no such selector and still takes the first credential found (`Choice::First`). `aicode` is separate: its seat is `[aicode] account_email` and its listing `[aicode.models] account_email`.
+
 Client `User-Agent`s are hardcoded to match the real clients (gemini-cli embeds the
 per-request model; antigravity is a fixed literal) — there is no version knob, since the
 version and string format change together and a hand-assembled value would only drift.

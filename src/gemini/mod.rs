@@ -50,6 +50,8 @@ pub struct GeminiState {
     /// `[aicode]` config. `None` disables the `aicode/` provider entirely —
     /// the model then 404s and every other route is unaffected.
     pub aicode: Option<AicodeConfig>,
+    /// `[antigravity] account_email`: which stored credential serves `antigravity/*`.
+    pub antigravity_email: Option<String>,
 }
 
 impl GeminiState {
@@ -58,6 +60,7 @@ impl GeminiState {
         models_file: Option<PathBuf>,
         anthropic_model_map: HashMap<String, String>,
         aicode: Option<AicodeConfig>,
+        antigravity_email: Option<String>,
     ) -> Self {
         let catalog = models::Catalog::load(models_file.as_deref());
         GeminiState {
@@ -66,6 +69,17 @@ impl GeminiState {
             models_file,
             anthropic_model_map,
             aicode,
+            antigravity_email,
+        }
+    }
+
+    /// How to choose among several stored credentials for `provider`. Only
+    /// `antigravity` has a selector; `gemini-cli` keeps taking the first found.
+    pub fn choice(&self, provider: &str) -> creds::Choice<'_> {
+        if provider == models::ANTIGRAVITY {
+            creds::Choice::Email(self.antigravity_email.as_deref())
+        } else {
+            creds::Choice::First
         }
     }
 }
@@ -160,7 +174,7 @@ async fn list_models(client: &reqwest::Client, state: &Arc<GeminiState>) -> Resp
 
     let mut gemini_cli_json = None;
     if providers.contains("gemini-cli") {
-        match creds::resolve_account("models", "gemini-cli", &state.auth_dirs).await {
+        match creds::resolve_account("models", "gemini-cli", &state.auth_dirs, state.choice("gemini-cli")).await {
             Ok((account, token)) => {
                 match models::fetch_real_gemini_models(client, &account.project_id, &token, &state.catalog).await {
                     Ok(json) => {
@@ -179,7 +193,7 @@ async fn list_models(client: &reqwest::Client, state: &Arc<GeminiState>) -> Resp
 
     let mut antigravity_json = None;
     if providers.contains("antigravity") {
-        match creds::resolve_account("models", "antigravity", &state.auth_dirs).await {
+        match creds::resolve_account("models", "antigravity", &state.auth_dirs, state.choice("antigravity")).await {
             Ok((account, token)) => {
                 match models::fetch_real_antigravity_models(client, &account.project_id, &token, &state.catalog).await {
                     Ok(json) => {
@@ -430,7 +444,7 @@ async fn handle_generate(
     }
 
     let (account, access_token) =
-        match creds::resolve_account("gemini", provider, &state.auth_dirs).await {
+        match creds::resolve_account("gemini", provider, &state.auth_dirs, state.choice(provider)).await {
             Ok(v) => v,
             Err(creds::AccountError::NoCredential) => {
                 return error_response(
@@ -445,6 +459,9 @@ async fn handle_generate(
                     ),
                     "UNAUTHENTICATED",
                 )
+            }
+            Err(creds::AccountError::Selection(msg)) => {
+                return error_response(StatusCode::UNAUTHORIZED, &msg, "UNAUTHENTICATED")
             }
             Err(creds::AccountError::RefreshFailed(msg)) => {
                 return error_response(StatusCode::BAD_GATEWAY, &msg, "UNAVAILABLE")

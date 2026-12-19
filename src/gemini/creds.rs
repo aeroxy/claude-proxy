@@ -211,13 +211,6 @@ fn parse_account(path: &Path) -> Option<Account> {
     }
 }
 
-/// Pick the first credential for `provider` found across `auth_dirs`.
-pub fn pick_account(provider: &str, auth_dirs: &[PathBuf]) -> Option<Account> {
-    discover_accounts(auth_dirs)
-        .into_iter()
-        .find(|a| a.provider == provider)
-}
-
 #[derive(Deserialize)]
 struct RefreshResponse {
     access_token: String,
@@ -518,8 +511,64 @@ pub async fn lazy_onboard(account: &mut Account, access_token: &str) -> anyhow::
 #[derive(Debug)]
 pub enum AccountError {
     NoCredential,
+    /// Several credentials and no way to tell which is meant, or a configured
+    /// email that none of them has.
+    Selection(String),
     RefreshFailed(String),
     OnboardFailed(String),
+}
+
+/// How to choose among several stored credentials for one provider.
+#[derive(Debug, Clone, Copy)]
+pub enum Choice<'a> {
+    /// The first one found. What `gemini-cli` has always done.
+    First,
+    /// The one with this email, or, with none named, the only one: several
+    /// are refused rather than picked by directory order, which can differ
+    /// between runs and machines and would spend a different account each time.
+    Email(Option<&'a str>),
+}
+
+/// `provider`'s credential among `accounts`, by `choice`.
+fn select_account(
+    provider: &str,
+    accounts: Vec<Account>,
+    choice: Choice<'_>,
+) -> Result<Account, AccountError> {
+    let mut mine: Vec<Account> = accounts
+        .into_iter()
+        .filter(|a| a.provider == provider)
+        .collect();
+    match choice {
+        Choice::First => {
+            if mine.is_empty() {
+                Err(AccountError::NoCredential)
+            } else {
+                Ok(mine.remove(0))
+            }
+        }
+        Choice::Email(Some(want)) => mine
+            .into_iter()
+            .find(|a| a.email.eq_ignore_ascii_case(want))
+            .ok_or_else(|| {
+                AccountError::Selection(format!(
+                    "No {provider} credential for `[{provider}] account_email = \"{want}\"`. \
+                     Run `claude-proxy login {provider}` with that account."
+                ))
+            }),
+        Choice::Email(None) => match mine.len() {
+            0 => Err(AccountError::NoCredential),
+            1 => Ok(mine.remove(0)),
+            n => {
+                let emails: Vec<&str> = mine.iter().map(|a| a.email.as_str()).collect();
+                Err(AccountError::Selection(format!(
+                    "{n} {provider} credentials on disk ({}) and `[{provider}] account_email` is \
+                     not set. Set it to the account to use.",
+                    emails.join(", ")
+                )))
+            }
+        },
+    }
 }
 
 /// Pick the account for `provider`, refresh its token, and lazily onboard a
@@ -531,13 +580,13 @@ pub async fn resolve_account(
     caller: &str,
     provider: &str,
     auth_dirs: &[PathBuf],
+    choice: Choice<'_>,
 ) -> Result<(Account, String), AccountError> {
     let dirs = auth_dirs.to_vec();
-    let account_provider = provider.to_string();
-    let account = tokio::task::spawn_blocking(move || pick_account(&account_provider, &dirs))
+    let accounts = tokio::task::spawn_blocking(move || discover_accounts(&dirs))
         .await
-        .unwrap_or(None);
-    let mut account = account.ok_or(AccountError::NoCredential)?;
+        .unwrap_or_default();
+    let mut account = select_account(provider, accounts, choice)?;
 
     let access_token = ensure_fresh(&account).await.map_err(|e| {
         warn!(
@@ -667,4 +716,70 @@ pub async fn get_vertex_token() -> anyhow::Result<String> {
     let _ = crate::interceptors::save_token_cache(&request_body, &token_json).await;
 
     Ok(access_token)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn acct(provider: &str, email: &str) -> Account {
+        Account {
+            provider: provider.to_string(),
+            email: email.to_string(),
+            project_id: String::new(),
+            access_token: String::new(),
+            refresh_token: String::new(),
+            expires_at_ms: 0,
+            file_path: PathBuf::new(),
+        }
+    }
+
+    fn two_antigravity() -> Vec<Account> {
+        vec![
+            acct(GEMINI_CLI, "gem@example.com"),
+            acct(ANTIGRAVITY, "a@example.com"),
+            acct(ANTIGRAVITY, "B@example.com"),
+        ]
+    }
+
+    #[test]
+    fn a_named_email_picks_that_account_whatever_the_order() {
+        let hit = select_account(ANTIGRAVITY, two_antigravity(), Choice::Email(Some("b@example.com")))
+            .unwrap();
+        assert_eq!(hit.email, "B@example.com");
+        let mut reversed = two_antigravity();
+        reversed.reverse();
+        let hit = select_account(ANTIGRAVITY, reversed, Choice::Email(Some("a@example.com"))).unwrap();
+        assert_eq!(hit.email, "a@example.com");
+    }
+
+    /// Another provider's account, or another email, must never stand in.
+    #[test]
+    fn a_named_email_nobody_has_is_refused_not_substituted() {
+        let err = select_account(ANTIGRAVITY, two_antigravity(), Choice::Email(Some("gem@example.com")))
+            .unwrap_err();
+        assert!(matches!(&err, AccountError::Selection(m) if m.contains("gem@example.com")), "{err:?}");
+    }
+
+    #[test]
+    fn several_with_no_email_are_refused_and_one_is_taken() {
+        let err = select_account(ANTIGRAVITY, two_antigravity(), Choice::Email(None)).unwrap_err();
+        assert!(
+            matches!(&err, AccountError::Selection(m) if m.contains("a@example.com") && m.contains("B@example.com")),
+            "{err:?}"
+        );
+        let hit = select_account(ANTIGRAVITY, vec![acct(ANTIGRAVITY, "a@example.com")], Choice::Email(None)).unwrap();
+        assert_eq!(hit.email, "a@example.com");
+        assert!(matches!(
+            select_account(ANTIGRAVITY, vec![acct(GEMINI_CLI, "g@example.com")], Choice::Email(None)),
+            Err(AccountError::NoCredential)
+        ));
+    }
+
+    /// `gemini-cli` keeps its historical first-found behaviour.
+    #[test]
+    fn first_still_takes_the_first_of_several() {
+        let accounts = vec![acct(GEMINI_CLI, "one@example.com"), acct(GEMINI_CLI, "two@example.com")];
+        assert_eq!(select_account(GEMINI_CLI, accounts, Choice::First).unwrap().email, "one@example.com");
+    }
 }

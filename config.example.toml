@@ -168,6 +168,13 @@ write_back = true
 # CLINE_DATA_DIR / ~/.cline/data; set it when the CLI keeps its config elsewhere.
 # settings_path = "~/.cline/data/settings/providers.json"
 
+# Which stored `antigravity` credential serves `antigravity/*`. Not needed with one
+# credential on disk. With several it is required: the scan order is a filesystem
+# walk, and picking by position would spend a different account from one run to
+# the next, so an ambiguous choice is refused with a 401 instead of guessed.
+# [antigravity]
+# account_email = "you@example.com"
+
 # Antigravity coding plan, entitled by a Gemini Enterprise licence, over the `businessaicode`
 # API, served as a fourth provider prefix (`aicode/<experience>`) on both
 # /v1beta and /v1/messages. It has no login of its own — it borrows a stored

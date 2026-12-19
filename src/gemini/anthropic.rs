@@ -391,7 +391,7 @@ async fn prepare(
     }
 
     let (account, access_token) =
-        match creds::resolve_account("anthropic", provider, &state.auth_dirs).await {
+        match creds::resolve_account("anthropic", provider, &state.auth_dirs, state.choice(provider)).await {
             Ok(v) => v,
             Err(creds::AccountError::NoCredential) => {
                 return Err(error_response(
@@ -400,6 +400,13 @@ async fn prepare(
                         "No credential for provider '{provider}'. Run `claude-proxy login {}`.",
                         login_name(provider)
                     ),
+                    "authentication_error",
+                ))
+            }
+            Err(creds::AccountError::Selection(msg)) => {
+                return Err(error_response(
+                    StatusCode::UNAUTHORIZED,
+                    &msg,
                     "authentication_error",
                 ))
             }
