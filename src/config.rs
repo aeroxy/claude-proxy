@@ -561,6 +561,12 @@ pub fn resolve_port(cli_port: Option<u16>, cfg: &ProxyConfig) -> u16 {
 /// reshape the host is dropped rather than trusted. Same check runs on the
 /// discovered location — see [`crate::gemini::aicode::valid_location`].
 fn validate_aicode(cfg: &mut AicodeConfig) {
+    // Trimmed, and blank is unset, like the other two account selectors.
+    cfg.account_email = cfg
+        .account_email
+        .take()
+        .map(|e| e.trim().to_string())
+        .filter(|e| !e.is_empty());
     validate_licence_overrides("[aicode]", &mut cfg.region, &mut cfg.project);
     if let Some(models) = &mut cfg.models {
         // Trimmed like `[antigravity] account_email`, so the two selectors read alike.
@@ -988,6 +994,16 @@ mod tests {
         validate_aicode(&mut cfg);
         assert_eq!(cfg.region.as_deref().map(str::trim), Some("us"));
         assert_eq!(cfg.project.as_deref().map(str::trim), Some("p"));
+    }
+
+    #[test]
+    fn seat_email_is_trimmed_and_blank_is_unset() {
+        let mut cfg: AicodeConfig = toml::from_str("account_email = \" seat@example.com \"").unwrap();
+        validate_aicode(&mut cfg);
+        assert_eq!(cfg.account_email.as_deref(), Some("seat@example.com"));
+        let mut cfg: AicodeConfig = toml::from_str("account_email = \"  \"").unwrap();
+        validate_aicode(&mut cfg);
+        assert_eq!(cfg.account_email, None);
     }
 
     #[test]
