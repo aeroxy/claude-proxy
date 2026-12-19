@@ -62,18 +62,22 @@ const GLOBAL_BASE: &str = "https://businessaicode.googleapis.com/v1beta";
 const DEFAULT_LOCATION: &str = "global";
 
 lazy_static! {
-    /// Discovered licences, keyed by account email. Per-process only — one GET
-    /// per proxy start. Deliberately not persisted: writing it to disk would
-    /// reopen the "which file owns this" question that keeps this provider's
-    /// state out of the shared credential file.
-    static ref LICENCE_CACHE: tokio::sync::Mutex<HashMap<String, Licence>> =
+    /// Discovered licences, keyed by account email and the configured project
+    /// that selected them. The project is in the key because `[aicode]` and
+    /// `[aicode.models]` can name the same account with different projects,
+    /// and each must get its own licence's location and tier. Per-process
+    /// only — one GET per account and project per proxy start. Deliberately
+    /// not persisted: writing it to disk would reopen the "which file owns
+    /// this" question that keeps this provider's state out of the shared
+    /// credential file.
+    static ref LICENCE_CACHE: tokio::sync::Mutex<HashMap<(String, Option<String>), Licence>> =
         tokio::sync::Mutex::new(HashMap::new());
 
     /// Serializes discovery so concurrent first requests don't each fetch.
-    /// Global rather than per-account **on purpose**: one `[aicode]` table means
-    /// one seat, so there is never a second account to contend with, and it is
-    /// held once per process for the length of a single GET. If multi-licence
-    /// support ever lands, this becomes a set of in-flight emails.
+    /// Global rather than per-account **on purpose**: there are at most two
+    /// lookups to contend, the seat and `[aicode.models]`'s, each run once per
+    /// process for the length of a single GET. If multi-licence support ever
+    /// lands, this becomes a set of in-flight emails.
     static ref DISCOVERY_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::new(());
 }
 
@@ -533,7 +537,7 @@ async fn resolve_target(
     })
 }
 
-/// Cached `:fetchLicenses`, one call per account per process.
+/// Cached `:fetchLicenses`, one call per account and configured project per process.
 async fn discover_licence(
     client: &reqwest::Client,
     cfg: &AicodeConfig,
@@ -541,13 +545,14 @@ async fn discover_licence(
     token: &str,
     cfg_project: Option<&str>,
 ) -> Result<Licence, AicodeError> {
-    if let Some(hit) = LICENCE_CACHE.lock().await.get(&account.email) {
+    let key = (account.email.clone(), cfg_project.map(str::to_string));
+    if let Some(hit) = LICENCE_CACHE.lock().await.get(&key) {
         return Ok(hit.clone());
     }
 
     let _guard = DISCOVERY_LOCK.lock().await;
     // Another task may have discovered while we waited for the lock.
-    if let Some(hit) = LICENCE_CACHE.lock().await.get(&account.email) {
+    if let Some(hit) = LICENCE_CACHE.lock().await.get(&key) {
         return Ok(hit.clone());
     }
 
@@ -587,10 +592,7 @@ async fn discover_licence(
         }
     );
 
-    LICENCE_CACHE
-        .lock()
-        .await
-        .insert(account.email.clone(), licence.clone());
+    LICENCE_CACHE.lock().await.insert(key, licence.clone());
     Ok(licence)
 }
 
@@ -1129,6 +1131,31 @@ mod tests {
     fn config_project_with_no_matching_licence_is_an_error() {
         let err = select_licence(vec![licence("a", "us")], Some("zzz")).unwrap_err();
         assert!(err.contains("zzz"), "{err}");
+    }
+
+    /// `[aicode]` and `[aicode.models]` can name one account with two projects. A licence cached for one must not answer for the other, or the listing would pair its own project with the seat's location and tier.
+    #[tokio::test]
+    async fn the_licence_cache_never_answers_for_another_project() {
+        let account = account(ANTIGRAVITY, "cache-key@example.com");
+        LICENCE_CACHE.lock().await.insert(
+            (account.email.clone(), Some("seat-proj".to_string())),
+            licence("seat-proj", "us"),
+        );
+        // Reaches nothing, so a cache miss fails at the fetch, with no network.
+        let offline = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all("http://127.0.0.1:9").unwrap())
+            .build()
+            .unwrap();
+        let cfg = AicodeConfig::default();
+        let hit = discover_licence(&offline, &cfg, &account, "t", Some("seat-proj"))
+            .await
+            .unwrap();
+        assert_eq!(hit.location, "us");
+        let miss = discover_licence(&offline, &cfg, &account, "t", Some("other-proj")).await;
+        assert!(
+            matches!(&miss, Err(AicodeError::Licence(m)) if m.contains("could not discover")),
+            "{miss:?}"
+        );
     }
 
     /// Parses the captured `:fetchLicenses` body verbatim.
