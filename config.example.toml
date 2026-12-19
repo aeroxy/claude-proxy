@@ -188,8 +188,9 @@ write_back = true
 # Omit the table entirely to disable the provider — `aicode/*` then 404s.
 [aicode]
 # Which stored gemini credential holds the seat. Required whenever more than one
-# is on disk: the scan order is a filesystem walk, and picking wrong could spend
-# another organisation's licence, so an ambiguous choice is refused, not guessed.
+# account's is on disk (one login in both auth dirs counts once): the scan order is
+# a filesystem walk, and picking wrong could spend another organisation's licence,
+# so an ambiguous choice is refused, not guessed.
 account_email = "you@example.com"
 
 # Licence project. Discovered; set it to disambiguate an account holding several

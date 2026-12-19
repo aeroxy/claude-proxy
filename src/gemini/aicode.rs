@@ -280,7 +280,9 @@ pub fn cause_chain(e: &(dyn std::error::Error + 'static)) -> String {
 /// that's correct; with two it's whichever file the filesystem happens to
 /// yield, which can differ between machines and between runs. Picking wrong is
 /// usually a 403, but if both accounts hold seats it silently spends the wrong
-/// org's — so an ambiguous choice is refused, not guessed.
+/// org's — so an ambiguous choice is refused, not guessed. One login stored in
+/// both auth dirs is one account, so it is not a choice at all
+/// ([`creds::distinct_accounts`]).
 pub async fn resolve_account(
     cfg: &AicodeConfig,
     auth_dirs: &[PathBuf],
@@ -289,10 +291,8 @@ pub async fn resolve_account(
     let accounts = tokio::task::spawn_blocking(move || creds::discover_accounts(&dirs))
         .await
         .unwrap_or_default();
-    let mut candidates: Vec<Account> = accounts
-        .into_iter()
-        .filter(|a| a.provider == GEMINI_CLI)
-        .collect();
+    // One login in both auth dirs is one seat holder, not an ambiguous choice.
+    let mut candidates = creds::distinct_accounts(GEMINI_CLI, accounts);
 
     if let Some(want) = cfg.account_email.as_deref().map(str::trim) {
         if !want.is_empty() {
@@ -315,16 +315,12 @@ pub async fn resolve_account(
                 .to_string(),
         )),
         1 => Ok(candidates.remove(0)),
-        _ => {
-            let emails: Vec<&str> = candidates.iter().map(|a| a.email.as_str()).collect();
-            Err(AicodeError::Credential(format!(
-                "{} gemini credentials on disk ({}) and `[aicode] account_email` is not set. \
-                 Set it to the account holding the seat — picking one arbitrarily could spend \
-                 the wrong organisation's licence.",
-                candidates.len(),
-                emails.join(", ")
-            )))
-        }
+        n => Err(AicodeError::Credential(format!(
+            "{n} gemini credentials on disk ({}) and `[aicode] account_email` is not set. \
+             Set it to the account holding the seat — picking one arbitrarily could spend \
+             the wrong organisation's licence.",
+            creds::email_list(&candidates)
+        ))),
     }
 }
 
@@ -918,6 +914,34 @@ mod tests {
             }),
             ..Default::default()
         }
+    }
+
+    fn write_seat(dir: &std::path::Path, email: &str) {
+        std::fs::write(
+            dir.join("gemini-seat.json"),
+            format!(r#"{{"type":"gemini","email":"{email}","token":{{"access_token":"stale"}}}}"#),
+        )
+        .unwrap();
+    }
+
+    /// One seat holder's login in both auth dirs is that seat, borrowed from the earlier dir, while two different seats stay a refused choice.
+    #[tokio::test]
+    async fn one_seat_login_in_both_dirs_is_one_seat() {
+        let (ours, theirs) = (scratch_dir("seat-ours"), scratch_dir("seat-theirs"));
+        write_seat(&ours, "seat@example.com");
+        write_seat(&theirs, "Seat@Example.com");
+        let dirs = [ours.clone(), theirs.clone()];
+        let same = resolve_account(&AicodeConfig::default(), &dirs).await;
+        write_seat(&theirs, "other@example.com");
+        let two = resolve_account(&AicodeConfig::default(), &dirs).await;
+        std::fs::remove_dir_all(&ours).ok();
+        std::fs::remove_dir_all(&theirs).ok();
+
+        assert_eq!(same.unwrap().file_path, ours.join("gemini-seat.json"));
+        assert!(
+            matches!(&two, Err(AicodeError::Credential(m)) if m.contains("(seat@example.com, other@example.com)")),
+            "{two:?}"
+        );
     }
 
     fn scratch_dir(tag: &str) -> PathBuf {

@@ -363,6 +363,8 @@ account_email = "<seat-holder>"     # which stored gemini cred; the only field n
 # user_tier   = "gcp-ge-plus-tier"  # override; else from :fetchLicenses
 ```
 
+`account_email` is needed only when credentials for more than one account are on disk; with several and none named, the request is refused rather than guessed. One login stored in both auth dirs counts as one account, and the earlier dir's file is borrowed (`creds::distinct_accounts`, shared with the antigravity selector).
+
 The `GET /v1beta/models` listing is fetched live (see above), and it needs an `antigravity` credential, which generation does not (`claude-proxy login antigravity`). By default that is the seat holder's, the same account as `account_email`. `[settings] models_file` with an `"aicode"` key is only the fallback for when that fetch fails, exactly like the other providers. `[aicode]` also makes the provider "available" for the listing, since it has no credential of its own to discover.
 
 #### `[aicode.models]`: list from a different account or licence

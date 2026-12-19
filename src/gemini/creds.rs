@@ -529,16 +529,13 @@ pub enum Choice<'a> {
     Email(Option<&'a str>),
 }
 
-/// `provider`'s credential among `accounts`, by `choice`.
-fn select_account(
-    provider: &str,
-    accounts: Vec<Account>,
-    choice: Choice<'_>,
-) -> Result<Account, AccountError> {
-    // One login stored in both auth dirs (ours and CLIProxyAPI's) is one
-    // account, not a choice between two: keep the first found, which is the
-    // earlier dir's. Either file spends the same account. A credential with no
-    // email can't be told apart from another, so it is never folded.
+/// `provider`'s credentials among `accounts`, one per account.
+///
+/// One login stored in both auth dirs (ours and CLIProxyAPI's) is one account,
+/// not a choice between two: the first found is kept, which is the earlier
+/// dir's. Either file spends the same account. A credential with no email can't
+/// be told apart from another, so it is never folded.
+pub fn distinct_accounts(provider: &str, accounts: Vec<Account>) -> Vec<Account> {
     let mut mine: Vec<Account> = Vec::new();
     for a in accounts.into_iter().filter(|a| a.provider == provider) {
         let seen = !a.email.is_empty() && mine.iter().any(|m| m.email.eq_ignore_ascii_case(&a.email));
@@ -546,6 +543,25 @@ fn select_account(
             mine.push(a);
         }
     }
+    mine
+}
+
+/// The emails of `accounts` for an error that names them, `<no email>` for one without.
+pub fn email_list(accounts: &[Account]) -> String {
+    accounts
+        .iter()
+        .map(|a| if a.email.is_empty() { "<no email>" } else { a.email.as_str() })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// `provider`'s credential among `accounts`, by `choice`.
+fn select_account(
+    provider: &str,
+    accounts: Vec<Account>,
+    choice: Choice<'_>,
+) -> Result<Account, AccountError> {
+    let mut mine = distinct_accounts(provider, accounts);
     match choice {
         Choice::First => {
             if mine.is_empty() {
@@ -566,17 +582,11 @@ fn select_account(
         Choice::Email(None) => match mine.len() {
             0 => Err(AccountError::NoCredential),
             1 => Ok(mine.remove(0)),
-            n => {
-                let emails: Vec<&str> = mine
-                    .iter()
-                    .map(|a| if a.email.is_empty() { "<no email>" } else { a.email.as_str() })
-                    .collect();
-                Err(AccountError::Selection(format!(
-                    "{n} {provider} credentials on disk ({}) and `[{provider}] account_email` is \
-                     not set. Set it to the account to use.",
-                    emails.join(", ")
-                )))
-            }
+            n => Err(AccountError::Selection(format!(
+                "{n} {provider} credentials on disk ({}) and `[{provider}] account_email` is \
+                 not set. Set it to the account to use.",
+                email_list(&mine)
+            ))),
         },
     }
 }
