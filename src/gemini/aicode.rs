@@ -722,14 +722,18 @@ async fn listing_source(
     cfg: &AicodeConfig,
     auth_dirs: &[PathBuf],
 ) -> anyhow::Result<(Target, String)> {
-    let dirs = auth_dirs.to_vec();
-    let accounts = tokio::task::spawn_blocking(move || creds::discover_accounts(&dirs))
-        .await
-        .unwrap_or_default();
+    // Read where each path needs it, so a listing that fails before that
+    // point never scans the auth dirs.
+    let antigravity_accounts = || async {
+        let dirs = auth_dirs.to_vec();
+        tokio::task::spawn_blocking(move || creds::discover_accounts(&dirs))
+            .await
+            .unwrap_or_default()
+    };
 
     if let Some(m) = &cfg.models {
         let email = m.account_email.trim();
-        let account = antigravity_account_for(accounts, email)
+        let account = antigravity_account_for(antigravity_accounts().await, email)
             .ok_or_else(|| NoAntigravityCredential(email.to_string()))?;
         // `resolve_target` reads only the licence overrides, which are this table's.
         let pick = AicodeConfig {
@@ -757,7 +761,7 @@ async fn listing_source(
     let target = resolve_target(client, cfg, &seat, None, Table::Seat)
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))?;
-    let account = antigravity_account_for(accounts, &target.email)
+    let account = antigravity_account_for(antigravity_accounts().await, &target.email)
         .ok_or_else(|| NoAntigravityCredential(target.email.clone()))?;
     let token = creds::ensure_fresh(&account).await?;
     Ok((target, token))
