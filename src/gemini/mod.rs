@@ -816,3 +816,18 @@ fn error_response(status: StatusCode, message: &str, gstatus: &str) -> Response<
     });
     json_response(status, body.to_string().into_bytes())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `choice` decides which provider gets the selector at all: `antigravity` only.
+    #[test]
+    fn only_antigravity_gets_the_email_selector() {
+        let set = GeminiState::new(Vec::new(), None, HashMap::new(), None, Some("me@example.com".to_string()));
+        assert!(matches!(set.choice(models::ANTIGRAVITY), creds::Choice::Email(Some("me@example.com"))));
+        assert!(matches!(set.choice(models::GEMINI_CLI), creds::Choice::First));
+        let unset = GeminiState::new(Vec::new(), None, HashMap::new(), None, None);
+        assert!(matches!(unset.choice(models::ANTIGRAVITY), creds::Choice::Email(None)));
+    }
+}

@@ -456,13 +456,7 @@ pub fn load_config(path_override: Option<PathBuf>) -> ProxyConfig {
                 if let Some(aicode) = &mut config.aicode {
                     validate_aicode(aicode);
                 }
-                // Blank counts as unset, like a blank `oauth_token`.
-                config.antigravity.account_email = config
-                    .antigravity
-                    .account_email
-                    .take()
-                    .map(|e| e.trim().to_string())
-                    .filter(|e| !e.is_empty());
+                validate_antigravity(&mut config.antigravity);
                 // Collected first: `validate_cline` takes `&mut config.cline`,
                 // which rules out borrowing `config.openai` alongside it.
                 let openai_names: Vec<String> =
@@ -580,6 +574,15 @@ fn validate_aicode(cfg: &mut AicodeConfig) {
             validate_licence_overrides("[aicode.models]", &mut models.region, &mut models.project);
         }
     }
+}
+
+/// Blank counts as unset, like a blank `oauth_token`.
+fn validate_antigravity(cfg: &mut AntigravityConfig) {
+    cfg.account_email = cfg
+        .account_email
+        .take()
+        .map(|e| e.trim().to_string())
+        .filter(|e| !e.is_empty());
 }
 
 fn validate_licence_overrides(table: &str, region: &mut Option<String>, project: &mut Option<String>) {
@@ -975,6 +978,16 @@ mod tests {
         assert_eq!(m.project, None, "a path-shaped project is dropped");
         assert_eq!(m.region, None, "a host-shaped region is dropped");
         assert_eq!(m.user_tier.as_deref(), Some("gcp-ge-plus-tier"));
+    }
+
+    #[test]
+    fn antigravity_email_is_trimmed_and_blank_is_unset() {
+        let mut cfg: AntigravityConfig = toml::from_str("account_email = \" me@example.com \"").unwrap();
+        validate_antigravity(&mut cfg);
+        assert_eq!(cfg.account_email.as_deref(), Some("me@example.com"));
+        let mut cfg: AntigravityConfig = toml::from_str("account_email = \"  \"").unwrap();
+        validate_antigravity(&mut cfg);
+        assert_eq!(cfg.account_email, None);
     }
 
     #[test]
