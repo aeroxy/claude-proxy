@@ -567,7 +567,10 @@ fn select_account(
             0 => Err(AccountError::NoCredential),
             1 => Ok(mine.remove(0)),
             n => {
-                let emails: Vec<&str> = mine.iter().map(|a| a.email.as_str()).collect();
+                let emails: Vec<&str> = mine
+                    .iter()
+                    .map(|a| if a.email.is_empty() { "<no email>" } else { a.email.as_str() })
+                    .collect();
                 Err(AccountError::Selection(format!(
                     "{n} {provider} credentials on disk ({}) and `[{provider}] account_email` is \
                      not set. Set it to the account to use.",
@@ -796,7 +799,7 @@ mod tests {
         // Two with no email may be two accounts, so they stay a refused choice.
         let err = select_account(ANTIGRAVITY, vec![acct(ANTIGRAVITY, ""), acct(ANTIGRAVITY, "")], Choice::Email(None))
             .unwrap_err();
-        assert!(matches!(err, AccountError::Selection(_)), "{err:?}");
+        assert!(matches!(&err, AccountError::Selection(m) if m.contains("(<no email>, <no email>)")), "{err:?}");
     }
 
     /// `gemini-cli` keeps its historical first-found behaviour.

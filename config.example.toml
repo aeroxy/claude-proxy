@@ -171,7 +171,8 @@ write_back = true
 # Which stored `antigravity` credential serves `antigravity/*`. Not needed with one
 # credential on disk. With several it is required: the scan order is a filesystem
 # walk, and picking by position would spend a different account from one run to
-# the next, so an ambiguous choice is refused with a 401 instead of guessed.
+# the next, so an ambiguous choice is refused with a 401 instead of guessed (the
+# models listing logs a warning and falls back instead).
 # [antigravity]
 # account_email = "you@example.com"
 
