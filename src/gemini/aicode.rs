@@ -74,11 +74,14 @@ lazy_static! {
         tokio::sync::Mutex::new(HashMap::new());
 
     /// Serializes discovery so concurrent first requests don't each fetch.
-    /// Global rather than per-account **on purpose**: there are at most two
-    /// lookups to contend, the seat and `[aicode.models]`'s, each run once per
-    /// process for the length of a single GET. If multi-licence support ever
-    /// lands, this becomes a set of in-flight emails.
-    static ref DISCOVERY_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::new(());
+    /// One lock per table (`Table::discovery_lock`), not one for both: a
+    /// failed lookup isn't cached, so a listing account that holds no licence
+    /// looks up again on every listing, and with one lock generation's first
+    /// request would wait behind each attempt. Within a table there is one
+    /// lookup to contend. When both tables name the same account and project,
+    /// they can each fetch once, and both store the same licence.
+    static ref SEAT_DISCOVERY: tokio::sync::Mutex<()> = tokio::sync::Mutex::new(());
+    static ref LISTING_DISCOVERY: tokio::sync::Mutex<()> = tokio::sync::Mutex::new(());
 }
 
 /// Counter for `X-Aicode-Request-Id`'s `<trajectory>-<n>`. **Process-wide, not
@@ -421,6 +424,13 @@ impl Table {
             Table::Listing => "[aicode.models]",
         }
     }
+
+    fn discovery_lock(self) -> &'static tokio::sync::Mutex<()> {
+        match self {
+            Table::Seat => &SEAT_DISCOVERY,
+            Table::Listing => &LISTING_DISCOVERY,
+        }
+    }
 }
 
 /// Choose among the licences an account holds. One is unambiguous; several need
@@ -574,7 +584,7 @@ async fn discover_licence(
         return Ok(hit.clone());
     }
 
-    let _guard = DISCOVERY_LOCK.lock().await;
+    let _guard = table.discovery_lock().lock().await;
     // Another task may have discovered while we waited for the lock.
     if let Some(hit) = LICENCE_CACHE.lock().await.get(&key) {
         return Ok(hit.clone());
@@ -1237,6 +1247,22 @@ mod tests {
     }
 
     /// `[aicode]` and `[aicode.models]` can name one account with two projects. A licence cached for one must not answer for the other, or the listing would pair its own project with the seat's location and tier.
+    #[tokio::test]
+    async fn a_listing_lookup_never_holds_up_the_seats() {
+        // The listing account's lookup is in flight, or stuck.
+        let _listing = Table::Listing.discovery_lock().lock().await;
+        let offline = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all("http://127.0.0.1:9").unwrap())
+            .build()
+            .unwrap();
+        let seat = account(GEMINI_CLI, "unqueued-seat@example.com");
+        let cfg = AicodeConfig::default();
+        let seat_lookup = discover_licence(&offline, &cfg, &seat, "t", None, Table::Seat);
+        // It fails at the unreachable fetch, but it gets to run.
+        let done = tokio::time::timeout(std::time::Duration::from_secs(10), seat_lookup).await;
+        assert!(matches!(done, Ok(Err(AicodeError::Licence(_)))), "{done:?}");
+    }
+
     #[tokio::test]
     async fn the_licence_cache_never_answers_for_another_project() {
         let lower = account(ANTIGRAVITY, "cache-key@example.com");
