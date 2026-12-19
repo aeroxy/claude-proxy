@@ -587,7 +587,8 @@ fn validate_antigravity(cfg: &mut AntigravityConfig) {
 
 fn validate_licence_overrides(table: &str, region: &mut Option<String>, project: &mut Option<String>) {
     if let Some(r) = region.as_deref() {
-        if !crate::gemini::aicode::valid_location(r) {
+        // Trimmed like `project` below: both are trimmed again where they are read.
+        if !crate::gemini::aicode::valid_location(r.trim()) {
             warn!(
                 "{table} region {:?} is not hostname-safe; ignoring it and falling back to discovery",
                 r
@@ -978,6 +979,15 @@ mod tests {
         assert_eq!(m.project, None, "a path-shaped project is dropped");
         assert_eq!(m.region, None, "a host-shaped region is dropped");
         assert_eq!(m.user_tier.as_deref(), Some("gcp-ge-plus-tier"));
+    }
+
+    /// A padded region is kept like a padded project: both are trimmed where they are read.
+    #[test]
+    fn a_padded_region_is_kept_like_a_padded_project() {
+        let mut cfg: AicodeConfig = toml::from_str("region = \" us \"\nproject = \" p \"").unwrap();
+        validate_aicode(&mut cfg);
+        assert_eq!(cfg.region.as_deref().map(str::trim), Some("us"));
+        assert_eq!(cfg.project.as_deref().map(str::trim), Some("p"));
     }
 
     #[test]
