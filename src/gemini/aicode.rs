@@ -996,6 +996,36 @@ mod tests {
         assert!(err.contains("antigravity-me.json"), "{err}");
     }
 
+    /// With part of its licence left to discover, an `[aicode.models]` listing discovers it for its own account and answers to its own table. The credential is fresh, so nothing refreshes, and the client reaches nothing, so discovery fails with no network.
+    #[tokio::test]
+    async fn a_models_table_discovers_under_its_own_table() {
+        let dir = scratch_dir("models-discover");
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        std::fs::write(
+            dir.join("antigravity-lister.json"),
+            format!(
+                r#"{{"type":"antigravity","email":"lister@example.com","access_token":"fresh","timestamp":{now_ms},"expires_in":3600}}"#
+            ),
+        )
+        .unwrap();
+        let mut cfg = models_table("lister@example.com");
+        cfg.models.as_mut().unwrap().user_tier = None;
+        let offline = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all("http://127.0.0.1:9").unwrap())
+            .build()
+            .unwrap();
+        let err = fetch_models_json(&offline, &cfg, std::slice::from_ref(&dir))
+            .await
+            .unwrap_err()
+            .to_string();
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(err.contains("could not discover the licence for lister@example.com"), "{err}");
+        assert!(err.contains("`[aicode.models] project`"), "{err}");
+    }
+
     /// Discovery authenticates with the gemini-cli token, so a listing that has
     /// to discover still refreshes it.
     #[tokio::test]
