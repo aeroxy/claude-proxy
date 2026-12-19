@@ -352,7 +352,19 @@ account_email = "<seat-holder>"     # which stored gemini cred; the only field n
 # user_tier   = "gcp-ge-plus-tier"  # override; else from :fetchLicenses
 ```
 
-The `GET /v1beta/models` listing is fetched live (see above), and it needs an `antigravity` credential for the same account as `account_email` (`claude-proxy login antigravity`), which generation does not. `[settings] models_file` with an `"aicode"` key is only the fallback for when that fetch fails, exactly like the other providers. `[aicode]` also makes the provider "available" for the listing, since it has no credential of its own to discover.
+The `GET /v1beta/models` listing is fetched live (see above), and it needs an `antigravity` credential, which generation does not (`claude-proxy login antigravity`). By default that is the seat holder's, the same account as `account_email`. `[settings] models_file` with an `"aicode"` key is only the fallback for when that fetch fails, exactly like the other providers. `[aicode]` also makes the provider "available" for the listing, since it has no credential of its own to discover.
+
+#### `[aicode.models]`: list from a different account or licence
+
+```toml
+[aicode.models]
+account_email = "<whoever>"   # required: which stored antigravity cred fetches the list
+# project     = "…"           # which of that account's licences; discovered when it holds exactly one
+# region      = "us"          # with project and user_tier all set, :fetchLicenses is skipped
+# user_tier   = "gcp-ge-plus-tier"
+```
+
+The listing needs nothing generation does, so it can be pointed at any account that holds a licence, which need not be the seat generation borrows. With the table set, the seat holder is never consulted (a machine with no `gemini-cli` credential can still list), the named account's antigravity credential sends the call, and the licence triple is resolved for *that* account, because the server validates the triple against the caller (the rows above). `:fetchLicenses` works with the antigravity token, so `project` alone is enough; the licence cache is keyed by email, so it never mixes with the seat's. A missing credential for that account is logged at warn rather than debug, since the table names it on purpose. The listing then shows that account's catalogue, which can differ from the seat's if their tiers differ; routing is by prefix, so generation is unaffected.
 
 No `[aicode]` → the provider is off and `aicode/*` 404s; nothing else changes.
 Errors distinguish what the upstream's own 403 never does — it returns the same

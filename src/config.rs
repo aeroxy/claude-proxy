@@ -96,6 +96,31 @@ pub struct AicodeConfig {
     /// Mandatory on the wire; optional here only because it is discoverable.
     #[serde(default)]
     pub user_tier: Option<String>,
+    /// `[aicode.models]`: where `GET /v1beta/models` fetches the catalogue
+    /// from, when that should not be the seat holder.
+    #[serde(default)]
+    pub models: Option<AicodeModelsConfig>,
+}
+
+/// `[aicode.models]` - the account and licence the model listing is fetched
+/// for, independent of the seat that generation borrows. Absent, the listing
+/// follows the seat holder. The catalogue call authorizes on the caller's own
+/// licence, so `project` (and `region` / `user_tier`, which skip discovery
+/// when all three are set) must be one this account holds.
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct AicodeModelsConfig {
+    /// Which stored `antigravity` credential to fetch with (`claude-proxy
+    /// login antigravity`). Not the `gemini-cli` one generation borrows.
+    pub account_email: String,
+    /// Licence project to list. Discovered when this account holds exactly one.
+    #[serde(default)]
+    pub project: Option<String>,
+    /// Licence location. Discovered from `:fetchLicenses` when unset.
+    #[serde(default)]
+    pub region: Option<String>,
+    /// `entitlement.userTier`. Discovered from `:fetchLicenses` when unset.
+    #[serde(default)]
+    pub user_tier: Option<String>,
 }
 
 /// `[cline]` — see [`crate::cline`]. Every field has a working default, so the
@@ -522,25 +547,39 @@ pub fn resolve_port(cli_port: Option<u16>, cfg: &ProxyConfig) -> u16 {
 /// reshape the host is dropped rather than trusted. Same check runs on the
 /// discovered location — see [`crate::gemini::aicode::valid_location`].
 fn validate_aicode(cfg: &mut AicodeConfig) {
-    if let Some(region) = &cfg.region {
-        if !crate::gemini::aicode::valid_location(region) {
+    validate_licence_overrides("[aicode]", &mut cfg.region, &mut cfg.project);
+    if let Some(models) = &mut cfg.models {
+        if models.account_email.trim().is_empty() {
             warn!(
-                "[aicode] region {:?} is not hostname-safe; ignoring it and falling back to discovery",
-                region
+                "[aicode.models] account_email is empty; ignoring the table and listing the seat holder's catalogue"
             );
-            cfg.region = None;
+            cfg.models = None;
+        } else {
+            validate_licence_overrides("[aicode.models]", &mut models.region, &mut models.project);
         }
     }
-    if let Some(p) = &cfg.project {
+}
+
+fn validate_licence_overrides(table: &str, region: &mut Option<String>, project: &mut Option<String>) {
+    if let Some(r) = region.as_deref() {
+        if !crate::gemini::aicode::valid_location(r) {
+            warn!(
+                "{table} region {:?} is not hostname-safe; ignoring it and falling back to discovery",
+                r
+            );
+            *region = None;
+        }
+    }
+    if let Some(p) = project.as_deref() {
         // Not just an emptiness check: `project` lands in two URL path segments
         // and in the `x-goog-user-project` header value, so it gets the same
         // treatment as `region` — see `aicode::valid_project`.
         if !crate::gemini::aicode::valid_project(p.trim()) {
             warn!(
-                "[aicode] project {:?} is not a valid project id; ignoring it and falling back to discovery",
+                "{table} project {:?} is not a valid project id; ignoring it and falling back to discovery",
                 p
             );
-            cfg.project = None;
+            *project = None;
         }
     }
 }
@@ -899,6 +938,30 @@ mod tests {
         assert_eq!(cfg.oauth_token, None);
 
         assert_eq!(ClaudeOAuthConfig::default().oauth_token, None);
+    }
+
+    #[test]
+    fn aicode_models_table_parses_and_is_validated_like_the_seat_overrides() {
+        let mut cfg: AicodeConfig = toml::from_str(
+            "project = \"seat-proj\"\n[models]\naccount_email = \"me@example.com\"\nproject = \"my/proj\"\nregion = \"us.evil\"\nuser_tier = \"gcp-ge-plus-tier\"",
+        )
+        .unwrap();
+        validate_aicode(&mut cfg);
+        assert_eq!(cfg.project.as_deref(), Some("seat-proj"));
+        let m = cfg.models.expect("a named account keeps the table");
+        assert_eq!(m.account_email, "me@example.com");
+        assert_eq!(m.project, None, "a path-shaped project is dropped");
+        assert_eq!(m.region, None, "a host-shaped region is dropped");
+        assert_eq!(m.user_tier.as_deref(), Some("gcp-ge-plus-tier"));
+    }
+
+    #[test]
+    fn aicode_models_table_without_an_account_is_rejected_or_dropped() {
+        assert!(toml::from_str::<AicodeConfig>("[models]\nproject = \"p\"").is_err());
+        let mut cfg: AicodeConfig = toml::from_str("[models]\naccount_email = \"  \"").unwrap();
+        validate_aicode(&mut cfg);
+        assert!(cfg.models.is_none());
+        assert!(AicodeConfig::default().models.is_none());
     }
 
     #[test]

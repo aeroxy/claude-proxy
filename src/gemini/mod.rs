@@ -208,8 +208,8 @@ async fn list_models(client: &reqwest::Client, state: &Arc<GeminiState>) -> Resp
                     Some(path) => format!("falling back to models_file {}", path.display()),
                     None => "with no models_file to fall back to".to_string(),
                 };
-                // Generation does not need the antigravity login, so lacking it is a normal setup, not a failure.
-                if e.is::<aicode::NoAntigravityCredential>() {
+                // Generation does not need the antigravity login, so lacking it is a normal setup, not a failure. An `[aicode.models]` table names the account on purpose, so there it is one.
+                if e.is::<aicode::NoAntigravityCredential>() && aicode_cfg.models.is_none() {
                     tracing::debug!("gemini: aicode catalogue not fetched, {}: {}", fallback, e);
                 } else {
                     tracing::warn!(

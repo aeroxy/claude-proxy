@@ -681,31 +681,61 @@ impl std::fmt::Display for NoAntigravityCredential {
 
 impl std::error::Error for NoAntigravityCredential {}
 
+/// The antigravity credential the catalogue is fetched with, and the licence triple it is fetched for.
+///
+/// With `[aicode.models]` that is the account and licence it names, and the seat holder is never consulted: the listing needs nothing generation does, so a machine with no `gemini-cli` credential at all can still list. Without it, the seat holder's antigravity credential and the triple generation resolves. Either way the credential and the triple belong to one account, because the server validates the triple against the caller.
+async fn listing_source(
+    client: &reqwest::Client,
+    cfg: &AicodeConfig,
+    auth_dirs: &[PathBuf],
+) -> anyhow::Result<(Account, Target)> {
+    let dirs = auth_dirs.to_vec();
+    let accounts = tokio::task::spawn_blocking(move || creds::discover_accounts(&dirs))
+        .await
+        .unwrap_or_default();
+
+    if let Some(m) = &cfg.models {
+        let email = m.account_email.trim();
+        let account = antigravity_account_for(accounts, email)
+            .ok_or_else(|| NoAntigravityCredential(email.to_string()))?;
+        // `resolve_target` reads only the licence overrides, which are this table's.
+        let pick = AicodeConfig {
+            account_email: Some(email.to_string()),
+            project: m.project.clone(),
+            region: m.region.clone(),
+            user_tier: m.user_tier.clone(),
+            models: None,
+        };
+        let target = resolve_target(client, &pick, &account, None)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        return Ok((account, target));
+    }
+
+    // Not `resolve`: this call sends with the seat holder's antigravity
+    // credential, so the gemini-cli token is refreshed only if discovery runs.
+    let seat = resolve_account(cfg, auth_dirs)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let target = resolve_target(client, cfg, &seat, None)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let account = antigravity_account_for(accounts, &target.email)
+        .ok_or_else(|| NoAntigravityCredential(target.email.clone()))?;
+    Ok((account, target))
+}
+
 /// The seat's experience catalogue as a `{"models":[...]}` Gemini listing, for `GET /v1beta/models`.
 ///
 /// This is the call the real Antigravity client makes, with two things that decide which catalogue comes back. The `auth_method=gcp` User-Agent: under antigravity's consumer one the same call answers 200 with a different, smaller list, and with no User-Agent it is a 403. And the licence triple from [`resolve_target`] in the body, see [`catalogue_body`]. No `x-goog-user-project`: the call authorizes on the caller's licence, not on a billing project.
 ///
-/// Needs an antigravity credential for the seat holder, which generation does not; without one the `Err` is a [`NoAntigravityCredential`]. Any failure is an `Err` so the caller can fall back to `[settings] models_file`; an empty answer is one too, since it would otherwise hide that fallback.
+/// Needs an antigravity credential, for the seat holder or for `[aicode.models]`'s account, which generation does not; without one the `Err` is a [`NoAntigravityCredential`]. Any failure is an `Err` so the caller can fall back to `[settings] models_file`; an empty answer is one too, since it would otherwise hide that fallback.
 pub async fn fetch_models_json(
     client: &reqwest::Client,
     cfg: &AicodeConfig,
     auth_dirs: &[PathBuf],
 ) -> anyhow::Result<serde_json::Value> {
-    // Not `resolve`: this call sends with the seat holder's antigravity
-    // credential, so the gemini-cli token is refreshed only if discovery runs.
-    let account = resolve_account(cfg, auth_dirs)
-        .await
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-    let target = resolve_target(client, cfg, &account, None)
-        .await
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-
-    let dirs = auth_dirs.to_vec();
-    let accounts = tokio::task::spawn_blocking(move || creds::discover_accounts(&dirs))
-        .await
-        .unwrap_or_default();
-    let account = antigravity_account_for(accounts, &target.email)
-        .ok_or_else(|| NoAntigravityCredential(target.email.clone()))?;
+    let (account, target) = listing_source(client, cfg, auth_dirs).await?;
     let token = creds::ensure_fresh(&account).await?;
 
     let resp = client
@@ -835,6 +865,70 @@ mod tests {
                 .contains("no antigravity credential for seat@example.com"),
             "{err}"
         );
+    }
+
+    fn models_table(email: &str) -> AicodeConfig {
+        AicodeConfig {
+            models: Some(crate::config::AicodeModelsConfig {
+                account_email: email.to_string(),
+                project: Some("example-ge-prod".to_string()),
+                region: Some("us".to_string()),
+                user_tier: Some("gcp-ge-plus-tier".to_string()),
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn scratch_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("aicode-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The listing can name an account that is not the seat: with no `gemini-cli` credential on disk at all, the seat holder cannot even be resolved, so the miss being the named account's proves it was never asked.
+    #[tokio::test]
+    async fn a_models_table_never_consults_the_seat_holder() {
+        let dir = scratch_dir("models-no-seat");
+        let err = fetch_models_json(
+            &reqwest::Client::new(),
+            &models_table("me@example.com"),
+            std::slice::from_ref(&dir),
+        )
+        .await
+        .unwrap_err();
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(err.is::<NoAntigravityCredential>(), "{err}");
+        assert!(
+            err.to_string()
+                .contains("no antigravity credential for me@example.com"),
+            "{err}"
+        );
+    }
+
+    /// The named account's own credential is the one that sends, picked by email among others, and a fully named licence needs no discovery. Expired with no refresh token, it fails before any request, naming its file.
+    #[tokio::test]
+    async fn a_models_table_sends_with_its_own_credential() {
+        let dir = scratch_dir("models-own");
+        for (file, email) in [
+            ("antigravity-me.json", "me@example.com"),
+            ("antigravity-other.json", "other@example.com"),
+        ] {
+            std::fs::write(
+                dir.join(file),
+                format!(r#"{{"type":"antigravity","email":"{email}","access_token":"stale"}}"#),
+            )
+            .unwrap();
+        }
+        let err = fetch_models_json(
+            &reqwest::Client::new(),
+            &models_table("me@example.com"),
+            std::slice::from_ref(&dir),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(err.contains("antigravity-me.json"), "{err}");
     }
 
     /// Discovery authenticates with the gemini-cli token, so a listing that has
