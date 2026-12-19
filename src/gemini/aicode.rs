@@ -714,14 +714,14 @@ impl std::fmt::Display for NoAntigravityCredential {
 
 impl std::error::Error for NoAntigravityCredential {}
 
-/// The antigravity credential the catalogue is fetched with, and the licence triple it is fetched for.
+/// The licence triple the catalogue is fetched for, and the antigravity token it is fetched with.
 ///
 /// With `[aicode.models]` that is the account and licence it names, and the seat holder is never consulted: the listing needs nothing generation does, so a machine with no `gemini-cli` credential at all can still list. Without it, the seat holder's antigravity credential and the triple generation resolves. Either way the credential and the triple belong to one account, because the server validates the triple against the caller.
 async fn listing_source(
     client: &reqwest::Client,
     cfg: &AicodeConfig,
     auth_dirs: &[PathBuf],
-) -> anyhow::Result<(Account, Target)> {
+) -> anyhow::Result<(Target, String)> {
     let dirs = auth_dirs.to_vec();
     let accounts = tokio::task::spawn_blocking(move || creds::discover_accounts(&dirs))
         .await
@@ -739,10 +739,14 @@ async fn listing_source(
             user_tier: m.user_tier.clone(),
             models: None,
         };
-        let target = resolve_target(client, &pick, &account, None, Table::Listing)
+        // Discovery and the catalogue send with this one credential, so one
+        // refresh serves both: a token discovery refreshed and then dropped
+        // would be refreshed again if its write-back had failed.
+        let token = creds::ensure_fresh(&account).await?;
+        let target = resolve_target(client, &pick, &account, Some(&token), Table::Listing)
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))?;
-        return Ok((account, target));
+        return Ok((target, token));
     }
 
     // Not `resolve`: this call sends with the seat holder's antigravity
@@ -755,7 +759,8 @@ async fn listing_source(
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     let account = antigravity_account_for(accounts, &target.email)
         .ok_or_else(|| NoAntigravityCredential(target.email.clone()))?;
-    Ok((account, target))
+    let token = creds::ensure_fresh(&account).await?;
+    Ok((target, token))
 }
 
 /// The seat's experience catalogue as a `{"models":[...]}` Gemini listing, for `GET /v1beta/models`.
@@ -768,8 +773,7 @@ pub async fn fetch_models_json(
     cfg: &AicodeConfig,
     auth_dirs: &[PathBuf],
 ) -> anyhow::Result<serde_json::Value> {
-    let (account, target) = listing_source(client, cfg, auth_dirs).await?;
-    let token = creds::ensure_fresh(&account).await?;
+    let (target, token) = listing_source(client, cfg, auth_dirs).await?;
 
     let resp = client
         .post(CATALOGUE_URL)
