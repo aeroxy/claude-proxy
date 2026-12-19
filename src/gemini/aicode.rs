@@ -407,10 +407,34 @@ pub async fn fetch_licences(
     Ok(parsed.licenses)
 }
 
+/// Which config table a licence lookup answers to, so its errors name the keys
+/// to set there: a hint pointing at `[aicode]` while fixing the listing would
+/// change the licence generation spends.
+#[derive(Debug, Clone, Copy)]
+enum Table {
+    /// `[aicode]`: the seat generation spends.
+    Seat,
+    /// `[aicode.models]`: the account the listing is fetched for.
+    Listing,
+}
+
+impl Table {
+    fn name(self) -> &'static str {
+        match self {
+            Table::Seat => "[aicode]",
+            Table::Listing => "[aicode.models]",
+        }
+    }
+}
+
 /// Choose among the licences an account holds. One is unambiguous; several need
-/// `[aicode] project` to say which, because spending the wrong one is a billing
+/// `project` to say which, because spending the wrong one is a billing
 /// decision, not a routing detail.
-fn select_licence(licences: Vec<Licence>, want_project: Option<&str>) -> Result<Licence, String> {
+fn select_licence(
+    licences: Vec<Licence>,
+    want_project: Option<&str>,
+    table: Table,
+) -> Result<Licence, String> {
     if let Some(want) = want_project {
         return licences
             .into_iter()
@@ -428,9 +452,10 @@ fn select_licence(licences: Vec<Licence>, want_project: Option<&str>) -> Result<
     let mut names: Vec<String> = vec![first.project.clone()];
     names.extend(rest.into_iter().map(|l| l.project));
     Err(format!(
-        "account holds {} licences ({}); set `[aicode] project` to pick one",
+        "account holds {} licences ({}); set `{} project` to pick one",
         names.len(),
-        names.join(", ")
+        names.join(", "),
+        table.name()
     ))
 }
 
@@ -445,7 +470,7 @@ pub async fn resolve(
 ) -> Result<(Target, String), AicodeError> {
     let account = resolve_account(cfg, auth_dirs).await?;
     let token = fresh_token(&account).await?;
-    let target = resolve_target(client, cfg, &account, Some(&token)).await?;
+    let target = resolve_target(client, cfg, &account, Some(&token), Table::Seat).await?;
     Ok((target, token))
 }
 
@@ -458,14 +483,17 @@ async fn fresh_token(account: &Account) -> Result<String, AicodeError> {
 }
 
 /// The licence triple for `account`. `token` is the caller's if it already
-/// holds one; without it, the gemini-cli credential is refreshed only when
-/// `:fetchLicenses` has to run, the one call here that sends with it.
+/// holds one; without it, `account`'s credential is refreshed only when
+/// `:fetchLicenses` has to run, the one call here that sends with it. `table`
+/// is where `cfg` came from, for the errors.
 async fn resolve_target(
     client: &reqwest::Client,
     cfg: &AicodeConfig,
     account: &Account,
     token: Option<&str>,
+    table: Table,
 ) -> Result<Target, AicodeError> {
+    let t = table.name();
     // Config alone can fully specify the target — skip discovery entirely then,
     // which is also the escape hatch if our client can't call :fetchLicenses.
     let cfg_project = configured(&cfg.project);
@@ -479,7 +507,7 @@ async fn resolve_target(
             Some(t) => t.to_string(),
             None => fresh_token(account).await?,
         };
-        Some(discover_licence(client, cfg, account, &token, cfg_project).await?)
+        Some(discover_licence(client, cfg, account, &token, cfg_project, table).await?)
     };
 
     let project = cfg_project
@@ -487,10 +515,9 @@ async fn resolve_target(
         .or_else(|| licence.as_ref().map(|l| l.project.clone()))
         .filter(|p| !p.is_empty())
         .ok_or_else(|| {
-            AicodeError::Licence(
-                "no licence project: discovery returned none and `[aicode] project` is unset"
-                    .to_string(),
-            )
+            AicodeError::Licence(format!(
+                "no licence project: discovery returned none and `{t} project` is unset"
+            ))
         })?;
 
     // Same check as the location's, one call site later, and for the same
@@ -499,7 +526,7 @@ async fn resolve_target(
     if !valid_project(&project) {
         return Err(AicodeError::Licence(format!(
             "licence project {project:?} contains characters that cannot appear in a URL path \
-             or a header value; set `[aicode] project` to override"
+             or a header value; set `{t} project` to override"
         )));
     }
 
@@ -513,7 +540,7 @@ async fn resolve_target(
     // the call site that matters, since nobody typed it.
     if !valid_location(&location) {
         return Err(AicodeError::Licence(format!(
-            "licence location {location:?} is not hostname-safe; set `[aicode] region` to override"
+            "licence location {location:?} is not hostname-safe; set `{t} region` to override"
         )));
     }
 
@@ -522,11 +549,10 @@ async fn resolve_target(
         .or_else(|| licence.as_ref().map(|l| l.user_tier.clone()))
         .filter(|t| !t.is_empty())
         .ok_or_else(|| {
-            AicodeError::Licence(
-                "no `entitlement.userTier`: discovery returned none and `[aicode] user_tier` is \
+            AicodeError::Licence(format!(
+                "no `entitlement.userTier`: discovery returned none and `{t} user_tier` is \
                  unset. It is mandatory upstream, so the request is not sent without it."
-                    .to_string(),
-            )
+            ))
         })?;
 
     Ok(Target {
@@ -544,6 +570,7 @@ async fn discover_licence(
     account: &Account,
     token: &str,
     cfg_project: Option<&str>,
+    table: Table,
 ) -> Result<Licence, AicodeError> {
     let key = (account.email.clone(), cfg_project.map(str::to_string));
     if let Some(hit) = LICENCE_CACHE.lock().await.get(&key) {
@@ -561,20 +588,23 @@ async fn discover_licence(
         .await
         .map_err(|e| {
             AicodeError::Licence(format!(
-                "could not discover the licence for {}: {e}. Set `[aicode] project`, `region` and \
+                "could not discover the licence for {}: {e}. Set `{} project`, `region` and \
                  `user_tier` in config to skip discovery.",
-                account.email
+                account.email,
+                table.name()
             ))
         })?;
 
-    let licence = select_licence(licences, cfg_project).map_err(|msg| {
+    let licence = select_licence(licences, cfg_project, table).map_err(|msg| {
         AicodeError::Licence(format!(
             "{msg} (account {}). {}",
             account.email,
-            if cfg.account_email.is_none() {
-                "If the seat is on a different account, set `[aicode] account_email`."
-            } else {
-                "Check that this account holds the seat."
+            match table {
+                Table::Listing => "Check that this account holds a Gemini Enterprise licence.",
+                Table::Seat if cfg.account_email.is_none() => {
+                    "If the seat is on a different account, set `[aicode] account_email`."
+                }
+                Table::Seat => "Check that this account holds the seat.",
             }
         ))
     })?;
@@ -708,7 +738,7 @@ async fn listing_source(
             user_tier: m.user_tier.clone(),
             models: None,
         };
-        let target = resolve_target(client, &pick, &account, None)
+        let target = resolve_target(client, &pick, &account, None, Table::Listing)
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         return Ok((account, target));
@@ -719,7 +749,7 @@ async fn listing_source(
     let seat = resolve_account(cfg, auth_dirs)
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))?;
-    let target = resolve_target(client, cfg, &seat, None)
+    let target = resolve_target(client, cfg, &seat, None, Table::Seat)
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     let account = antigravity_account_for(accounts, &target.email)
@@ -1104,7 +1134,7 @@ mod tests {
 
     #[test]
     fn one_licence_needs_no_config() {
-        let got = select_licence(vec![licence("p", "us")], None).unwrap();
+        let got = select_licence(vec![licence("p", "us")], None, Table::Seat).unwrap();
         assert_eq!(got.project, "p");
         assert_eq!(got.location, "us");
     }
@@ -1113,23 +1143,33 @@ mod tests {
     /// the same as the 403 a wrong region gives.
     #[test]
     fn no_licence_is_an_error_naming_the_problem() {
-        let err = select_licence(vec![], None).unwrap_err();
+        let err = select_licence(vec![], None, Table::Seat).unwrap_err();
         assert!(err.contains("no Gemini Enterprise licence"), "{err}");
     }
 
     #[test]
     fn several_licences_need_config_project() {
-        let err = select_licence(vec![licence("a", "us"), licence("b", "global")], None)
+        let err = select_licence(vec![licence("a", "us"), licence("b", "global")], None, Table::Seat)
             .unwrap_err();
         assert!(err.contains('a') && err.contains('b'), "{err}");
-        let got = select_licence(vec![licence("a", "us"), licence("b", "global")], Some("b"))
+        let got = select_licence(vec![licence("a", "us"), licence("b", "global")], Some("b"), Table::Seat)
             .unwrap();
         assert_eq!(got.location, "global");
     }
 
+    /// Following the listing's hint must not change the seat: it names the listing's own table.
+    #[test]
+    fn the_listing_is_told_to_set_its_own_table() {
+        let two = || vec![licence("a", "us"), licence("b", "global")];
+        let err = select_licence(two(), None, Table::Listing).unwrap_err();
+        assert!(err.contains("`[aicode.models] project`"), "{err}");
+        let err = select_licence(two(), None, Table::Seat).unwrap_err();
+        assert!(err.contains("`[aicode] project`"), "{err}");
+    }
+
     #[test]
     fn config_project_with_no_matching_licence_is_an_error() {
-        let err = select_licence(vec![licence("a", "us")], Some("zzz")).unwrap_err();
+        let err = select_licence(vec![licence("a", "us")], Some("zzz"), Table::Seat).unwrap_err();
         assert!(err.contains("zzz"), "{err}");
     }
 
@@ -1147,13 +1187,13 @@ mod tests {
             .build()
             .unwrap();
         let cfg = AicodeConfig::default();
-        let hit = discover_licence(&offline, &cfg, &account, "t", Some("seat-proj"))
+        let hit = discover_licence(&offline, &cfg, &account, "t", Some("seat-proj"), Table::Seat)
             .await
             .unwrap();
         assert_eq!(hit.location, "us");
-        let miss = discover_licence(&offline, &cfg, &account, "t", Some("other-proj")).await;
+        let miss = discover_licence(&offline, &cfg, &account, "t", Some("other-proj"), Table::Listing).await;
         assert!(
-            matches!(&miss, Err(AicodeError::Licence(m)) if m.contains("could not discover")),
+            matches!(&miss, Err(AicodeError::Licence(m)) if m.contains("could not discover") && m.contains("`[aicode.models] project`")),
             "{miss:?}"
         );
     }
