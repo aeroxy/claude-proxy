@@ -572,7 +572,8 @@ async fn discover_licence(
     cfg_project: Option<&str>,
     table: Table,
 ) -> Result<Licence, AicodeError> {
-    let key = (account.email.clone(), cfg_project.map(str::to_string));
+    // Folded like every account match here, so one account is one entry.
+    let key = (account.email.to_ascii_lowercase(), cfg_project.map(str::to_string));
     if let Some(hit) = LICENCE_CACHE.lock().await.get(&key) {
         return Ok(hit.clone());
     }
@@ -1176,9 +1177,9 @@ mod tests {
     /// `[aicode]` and `[aicode.models]` can name one account with two projects. A licence cached for one must not answer for the other, or the listing would pair its own project with the seat's location and tier.
     #[tokio::test]
     async fn the_licence_cache_never_answers_for_another_project() {
-        let account = account(ANTIGRAVITY, "cache-key@example.com");
+        let lower = account(ANTIGRAVITY, "cache-key@example.com");
         LICENCE_CACHE.lock().await.insert(
-            (account.email.clone(), Some("seat-proj".to_string())),
+            (lower.email.clone(), Some("seat-proj".to_string())),
             licence("seat-proj", "us"),
         );
         // Reaches nothing, so a cache miss fails at the fetch, with no network.
@@ -1187,11 +1188,17 @@ mod tests {
             .build()
             .unwrap();
         let cfg = AicodeConfig::default();
-        let hit = discover_licence(&offline, &cfg, &account, "t", Some("seat-proj"), Table::Seat)
+        let hit = discover_licence(&offline, &cfg, &lower, "t", Some("seat-proj"), Table::Seat)
             .await
             .unwrap();
         assert_eq!(hit.location, "us");
-        let miss = discover_licence(&offline, &cfg, &account, "t", Some("other-proj"), Table::Listing).await;
+        // The same account spelled in another case is the same entry.
+        let shouty = account(ANTIGRAVITY, "Cache-Key@Example.com");
+        let hit = discover_licence(&offline, &cfg, &shouty, "t", Some("seat-proj"), Table::Seat)
+            .await
+            .unwrap();
+        assert_eq!(hit.project, "seat-proj");
+        let miss = discover_licence(&offline, &cfg, &lower, "t", Some("other-proj"), Table::Listing).await;
         assert!(
             matches!(&miss, Err(AicodeError::Licence(m)) if m.contains("could not discover") && m.contains("`[aicode.models] project`")),
             "{miss:?}"
