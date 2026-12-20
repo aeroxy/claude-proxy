@@ -15,17 +15,24 @@ use tracing::debug;
 
 const SKIP_SIG: &str = "skip_thought_signature_validator";
 
-/// The only top-level fields `businessaicode` accepts, taken from captured
-/// client traffic. This is an allowlist and not a filter-of-known-bad because
-/// the API rejects unknown names outright — `project`, which both envelope
-/// translators inject, is a 400 there.
-const AICODE_ALLOWED: [&str; 6] = [
+/// The only top-level fields `businessaicode` accepts. This is an allowlist
+/// and not a filter-of-known-bad because the API rejects unknown names
+/// outright — `project`, which both envelope translators inject, is a 400
+/// there.
+///
+/// The first six come from captured client traffic. `continuationToken` does
+/// not: it is Gemini 4 long decode's next-hop field, from Google's public docs
+/// (<https://ai.google.dev/gemini-api/docs/long-decode>), and whether
+/// `businessaicode` accepts it is not yet verified. A 400 naming the field
+/// would mean it doesn't.
+const AICODE_ALLOWED: [&str; 7] = [
     "contents",
     "systemInstruction",
     "tools",
     "toolConfig",
     "generationConfig",
     "labels",
+    "continuationToken",
 ];
 
 /// Build the gemini-cli payload for `action` (`generateContent` /
@@ -590,6 +597,19 @@ mod aicode_tests {
         assert!(out.get("request").is_none(), "must not stay an envelope");
         assert_eq!(out["aicode"]["experience"], "gemini-3.7-flash-high");
         assert_eq!(out["entitlement"]["userTier"], "gcp-ge-plus-tier");
+    }
+
+    /// A long-decode hop is the identical request plus a top-level
+    /// `continuationToken`, so the token has to reach the flat body as sent,
+    /// while a name the allowlist doesn't carry still falls out.
+    #[test]
+    fn continuation_token_survives_and_unknown_fields_do_not() {
+        let mut raw: Value = serde_json::from_slice(&body()).unwrap();
+        raw["continuationToken"] = json!("tok-abc_123==");
+        raw["notARealField"] = json!(true);
+        let (out, _) = gemini_to_aicode(&serde_json::to_vec(&raw).unwrap(), "e", "t");
+        assert_eq!(out["continuationToken"], "tok-abc_123==");
+        assert!(out.get("notARealField").is_none());
     }
 
     /// Captured requests carry `functionDeclarations[].parameters`; the native
