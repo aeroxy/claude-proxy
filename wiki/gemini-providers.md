@@ -303,8 +303,12 @@ adding `aicode.experience` and `entitlement.userTier`. `project`, `model` and
 outright, so this is an allowlist rather than a list of things to delete. The
 first six come from captured client traffic. `continuationToken` is Gemini 4
 [long decode](https://ai.google.dev/gemini-api/docs/long-decode?generate-content=true)'s
-next-hop field, taken from Google's docs, and whether `businessaicode` accepts
-it is not yet verified. Tool schemas are renamed
+next-hop field, taken from Google's docs. `businessaicode` doesn't take it yet:
+on 2026-12-20 both `v1beta` and `v1alpha` answered a made-up token with
+`400 Unknown name "continuationToken": Cannot find field` (`v1beta1` and `v1`
+don't exist there). It stays listed so continuation works once Google adds it,
+and until then a client that sends a token gets that 400 instead of a silent
+drop. Tool schemas are renamed
 `parametersJsonSchema` → `parameters` and cleaned, same as antigravity.
 
 `X-Aicode-Trajectory-Id` comes from `stable_session_id` (a hash of the first

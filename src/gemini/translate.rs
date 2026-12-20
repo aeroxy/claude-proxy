@@ -15,7 +15,7 @@ use tracing::debug;
 
 const SKIP_SIG: &str = "skip_thought_signature_validator";
 
-/// The only top-level fields `businessaicode` accepts. This is an allowlist
+/// The only top-level fields sent to `businessaicode`. This is an allowlist
 /// and not a filter-of-known-bad because the API rejects unknown names
 /// outright — `project`, which both envelope translators inject, is a 400
 /// there.
@@ -24,8 +24,11 @@ const SKIP_SIG: &str = "skip_thought_signature_validator";
 /// not: it is Gemini 4 long decode's next-hop field, from Google's public docs
 /// (<https://ai.google.dev/gemini-api/docs/long-decode?generate-content=true>;
 /// without the query the page describes the Interactions API, whose names
-/// differ), and whether `businessaicode` accepts it is not yet verified. A 400
-/// naming the field would mean it doesn't.
+/// differ). `businessaicode` doesn't take it yet: on 2026-12-20 both `v1beta`
+/// and `v1alpha` answered a made-up token with `400 Unknown name
+/// "continuationToken": Cannot find field`. It stays listed so continuation
+/// works through the proxy once Google adds it there. Until then a client that
+/// sends a token gets that 400 instead of having it silently dropped.
 const AICODE_ALLOWED: [&str; 7] = [
     "contents",
     "systemInstruction",
