@@ -297,10 +297,14 @@ the licence. Generate calls always send the header, set to the licence project.
 [thought-signature rule](#requestresponse-transform) that keeps a client's
 signature and gives an unsigned call the sentinel, empty-part filtering) and
 then keeps only `contents`, `systemInstruction`,
-`tools`, `toolConfig`, `generationConfig`, `labels`, adding `aicode.experience`
-and `entitlement.userTier`. `project`, `model` and `safetySettings` fall out by
-construction — the API rejects unknown names outright, so this is an allowlist
-rather than a list of things to delete. Tool schemas are renamed
+`tools`, `toolConfig`, `generationConfig`, `labels` and `continuationToken`,
+adding `aicode.experience` and `entitlement.userTier`. `project`, `model` and
+`safetySettings` fall out by construction — the API rejects unknown names
+outright, so this is an allowlist rather than a list of things to delete. The
+first six come from captured client traffic. `continuationToken` is Gemini 4
+[long decode](https://ai.google.dev/gemini-api/docs/long-decode?generate-content=true)'s
+next-hop field, taken from Google's docs, and whether `businessaicode` accepts
+it is not yet verified. Tool schemas are renamed
 `parametersJsonSchema` → `parameters` and cleaned, same as antigravity.
 
 `X-Aicode-Trajectory-Id` comes from `stable_session_id` (a hash of the first

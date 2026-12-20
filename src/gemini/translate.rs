@@ -22,9 +22,10 @@ const SKIP_SIG: &str = "skip_thought_signature_validator";
 ///
 /// The first six come from captured client traffic. `continuationToken` does
 /// not: it is Gemini 4 long decode's next-hop field, from Google's public docs
-/// (<https://ai.google.dev/gemini-api/docs/long-decode>), and whether
-/// `businessaicode` accepts it is not yet verified. A 400 naming the field
-/// would mean it doesn't.
+/// (<https://ai.google.dev/gemini-api/docs/long-decode?generate-content=true>;
+/// without the query the page describes the Interactions API, whose names
+/// differ), and whether `businessaicode` accepts it is not yet verified. A 400
+/// naming the field would mean it doesn't.
 const AICODE_ALLOWED: [&str; 7] = [
     "contents",
     "systemInstruction",
