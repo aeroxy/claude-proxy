@@ -153,14 +153,14 @@ fn version_fingerprint(req: &Value, version: &str) -> String {
 /// billing block, identity block, then the client's own blocks untouched.
 ///
 /// The billing block is
-/// `x-anthropic-billing-header: cc_version=…; cc_entrypoint=…; cch=…; cc_prev_req=…; cc_prompt_id=…; cc_turn_origin=human; cc_prompt_index=…; cc_turn_index=…;`
+/// `x-anthropic-billing-header: cc_version=…; cc_entrypoint=…; cch=…; cc_prev_req=…; cc_prompt_id=…; cc_turn_origin=human; cc_prompt_index=…; cc_turn_index=…; cc_exact_input=true;`
 /// — `cc_version` is `major.minor.patch` plus [`version_fingerprint`];
 /// `cc_prev_req` is the upstream `request-id` of this session's previous call
 /// and is **omitted when there is none** (a fresh session) rather than faked;
 /// `cc_prompt_id` is [`prompt_id`]; `cc_turn_origin` is always `human`, the
 /// origin of a typed prompt, since every caller here is one; the two indices are
 /// [`turn_position`], left out of a `thread` continuation, whose position this
-/// request alone can't tell.
+/// request alone can't tell; `cc_exact_input=true` matches the 2.1.354 capture.
 ///
 /// Both injected blocks deliberately omit `cache_control`: a real CLI puts its
 /// breakpoints on later blocks, and spending one here would take it from the
@@ -243,6 +243,9 @@ pub fn normalize_system(
                 " cc_prompt_index={prompt_index}; cc_turn_index={turn_index};"
             ));
         }
+        // Emitted unconditionally to match the 2.1.354 capture; the compiled
+        // CLI binary does not expose when it is set.
+        billing.push_str(" cc_exact_input=true;");
         blocks.insert(0, json!({"type": "text", "text": billing}));
     }
 
@@ -792,13 +795,13 @@ mod tests {
     }
 
     #[test]
-    fn billing_block_ends_with_prev_req_prompt_id_origin_then_position_in_the_cli_layout() {
+    fn billing_block_ends_with_prev_req_prompt_id_origin_position_and_exact_input() {
         let mut req = json!({"system": "hi"});
         normalize_system(&mut req, &cfg(), PROMPT, Some("req_011CedER1kNBruBQPL5MuyAv"));
         let billing = texts(&req)[0].clone();
         assert!(billing.ends_with(&format!(
             "; cc_prev_req=req_011CedER1kNBruBQPL5MuyAv; cc_prompt_id={PROMPT}; \
-             cc_turn_origin=human; cc_prompt_index=0; cc_turn_index=1;"
+             cc_turn_origin=human; cc_prompt_index=0; cc_turn_index=1; cc_exact_input=true;"
         )));
         // Every field is `key=value;` separated by single spaces, like the CLI's.
         assert!(!billing.contains(";;") && !billing.contains("  "));
@@ -811,7 +814,8 @@ mod tests {
         let billing = texts(&req)[0].clone();
         assert!(!billing.contains("cc_prev_req"));
         assert!(billing.ends_with(&format!(
-            "; cc_prompt_id={PROMPT}; cc_turn_origin=human; cc_prompt_index=0; cc_turn_index=1;"
+            "; cc_prompt_id={PROMPT}; cc_turn_origin=human; cc_prompt_index=0; cc_turn_index=1; \
+             cc_exact_input=true;"
         )));
     }
 
@@ -823,6 +827,8 @@ mod tests {
             billing
                 .split("cc_turn_origin=human; ")
                 .nth(1)
+                .unwrap()
+                .strip_suffix(" cc_exact_input=true;")
                 .unwrap()
                 .to_string()
         };
@@ -867,6 +873,12 @@ mod tests {
         ]}]});
         // Same suffix as the bare prompt in `version_fingerprint_matches_the_cli`.
         assert_eq!(version_fingerprint(&with_reminders, "2.1.280"), "c78");
+        // Matches the captured 2.1.354 request ("hi!" after four reminders).
+        let captured = json!({"messages": [{"role": "user", "content": [
+            {"type": "text", "text": "<system-reminder>\ninstructions\n</system-reminder>"},
+            {"type": "text", "text": "hi!"},
+        ]}]});
+        assert_eq!(version_fingerprint(&captured, "2.1.354"), "023");
     }
 
     #[test]
@@ -882,7 +894,7 @@ mod tests {
         // It carries only its newest turn, so where it sits in the conversation
         // is unknown: no indices, rather than a count restarted at 1.
         assert!(!t[0].contains("cc_prompt_index") && !t[0].contains("cc_turn_index"));
-        assert!(t[0].ends_with("cc_turn_origin=human;"));
+        assert!(t[0].ends_with("cc_turn_origin=human; cc_exact_input=true;"));
 
         let client_billing =
             "x-anthropic-billing-header: cc_version=9.9.9; cc_entrypoint=cli; cch=abcde;";
@@ -900,12 +912,12 @@ mod tests {
 
     #[test]
     fn default_versions_reproduce_the_cli_user_agent() {
-        assert_eq!(user_agent(&cfg()), "claude-cli/2.1.333 (external, cli)");
+        assert_eq!(user_agent(&cfg()), "claude-cli/2.1.354 (external, cli)");
         let mut c = cfg();
         c.entrypoint = "claude-vscode".into();
         assert_eq!(
             user_agent(&c),
-            "claude-cli/2.1.333 (external, claude-vscode, agent-sdk/0.3.333)"
+            "claude-cli/2.1.354 (external, claude-vscode, agent-sdk/0.3.354)"
         );
     }
 

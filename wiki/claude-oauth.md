@@ -174,7 +174,7 @@ is the design rule — see [src/claude_oauth/disguise.rs](../src/claude_oauth/di
 ### 2. Cosmetic — always injected, zero effect on generation
 
 - **`system[0]`: the billing block.**
-  `x-anthropic-billing-header: cc_version=<cli_version>.<fp>; cc_entrypoint=<entrypoint>; cch=<hash>; cc_prev_req=<request-id>; cc_prompt_id=<uuid>; cc_turn_origin=human; cc_prompt_index=<n>; cc_turn_index=<n>;`
+  `x-anthropic-billing-header: cc_version=<cli_version>.<fp>; cc_entrypoint=<entrypoint>; cch=<hash>; cc_prev_req=<request-id>; cc_prompt_id=<uuid>; cc_turn_origin=human; cc_prompt_index=<n>; cc_turn_index=<n>; cc_exact_input=true;`
   — an HTTP-header-shaped string the CLI carries *in the prompt*, not in a header
   (it appears nowhere in the captured header list). `cch` is a stand-in: the CLI
   writes `cch=00000` and replaces it as the request goes out, escaping every
@@ -203,6 +203,7 @@ is the design rule — see [src/claude_oauth/disguise.rs](../src/claude_oauth/di
   after compacting a conversation, which a transcript doesn't show, so here a
   compacted conversation counts from its new start. A thread continuation leaves
   both out: it carries only the newest turn, so its position is unknown here.
+  `cc_exact_input=true;` is appended unconditionally to match the 2.1.354 capture; the compiled CLI binary does not expose when it is set.
 - **Neither injected block carries `cache_control`** — a real CLI puts its
   breakpoints on later blocks, and spending one here would take it from the
   client's budget of four.
@@ -330,9 +331,7 @@ in on its own: the beta is the one switch. The prefixes are a
 denylist (`BLOCKED_CLIENT_BETA_PREFIXES` in `disguise.rs`), so a billing beta
 Anthropic adds later is forwarded until it's added there.
 
-The default is the list 2.1.333 sends on a main-loop request, in its order (the
-same on a thread's first request and on its continuations), **plus
-`server-side-fallback-2026-07-01`**. `message-threads-2026-08-12` is what makes
+The default is the list 2.1.354 sends on a main-loop request (and 2.1.333 before it), in its order (the same on a thread's first request and on its continuations), **minus `fallback-credit-2026-06-01` and plus `context-1m-2025-08-07` and `server-side-fallback-2026-07-01`**. `message-threads-2026-08-12` is what makes
 the CLI's `thread` field legal, so without it every 2.1.333 request through this
 surface would fail. The CLI sends the fallback beta only together
 with a `fallbacks` body field, which asks the server to retry a refused request on
@@ -414,9 +413,9 @@ complete config. Absent = surface disabled.
 [claude_oauth]
 prefix           = "claude-oauth"  # explicit routing prefix; the only MITM gate
 serve_unprefixed = true            # serve plain model names on the origin branch
-cli_version      = "2.1.333"       # the user-agent, and cc_version (suffix computed per conversation)
+cli_version      = "2.1.354"       # the user-agent, and cc_version (suffix computed per conversation)
 entrypoint       = "cli"           # cc_entrypoint; pairs with the identity variant + UA suffix
-agent_sdk_version = "0.3.333"      # `agent-sdk/<v>` in the user-agent, non-cli entrypoints only
+agent_sdk_version = "0.3.354"      # `agent-sdk/<v>` in the user-agent, non-cli entrypoints only
 write_back       = true            # merge refreshed tokens back into the Keychain
 # oauth_token    = "sk-ant-oat01-…" # `claude setup-token`; replaces the Keychain, never refreshed
 betas            = [ … ]           # anthropic-beta base; client betas follow
