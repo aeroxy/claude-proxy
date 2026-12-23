@@ -139,8 +139,9 @@ pub struct AicodeConfig {
     #[serde(default)]
     pub models: Option<AicodeModelsConfig>,
     /// Ordered seat sequence (`[[aicode.accounts]]`). When non-empty, starts at
-    /// slot 0, advances to the next slot on HTTP 429 (wrapping around), and stays
-    /// there until the next 429. When empty, uses the flat fields above.
+    /// slot 0, advances to the next slot on HTTP 429/401/403 or a seat failure
+    /// (wrapping around), and stays there until the next one. A slot inherits none
+    /// of the flat fields above; those apply only when the list is empty.
     #[serde(default)]
     pub accounts: Vec<AicodeAccountSlot>,
 }
@@ -495,11 +496,17 @@ pub fn load_config(path_override: Option<PathBuf>) -> ProxyConfig {
                 if let Some(claude) = &mut config.claude_oauth {
                     validate_claude_oauth(claude);
                 }
-                if let Some(aicode) = &mut config.aicode {
-                    validate_aicode(aicode);
+                let pools = config
+                    .aicode
+                    .as_mut()
+                    .map_or(Ok(()), validate_aicode)
+                    .and_then(|()| validate_antigravity(&mut config.antigravity))
+                    .and_then(|()| validate_gemini_cli(&mut config.gemini_cli));
+                if let Err(e) = pools {
+                    // `eprintln!`, not `warn!`: `start` loads config before tracing is up.
+                    eprintln!("claude-proxy: {}: {e}", path.display());
+                    std::process::exit(1);
                 }
-                validate_antigravity(&mut config.antigravity);
-                validate_gemini_cli(&mut config.gemini_cli);
                 // Collected first: `validate_cline` takes `&mut config.cline`,
                 // which rules out borrowing `config.openai` alongside it.
                 let openai_names: Vec<String> =
@@ -603,7 +610,7 @@ pub fn resolve_port(cli_port: Option<u16>, cfg: &ProxyConfig) -> u16 {
 /// (`businessaicode.<region>.rep.googleapis.com`), so a value that could
 /// reshape the host is dropped rather than trusted. Same check runs on the
 /// discovered location — see [`crate::gemini::aicode::valid_location`].
-fn validate_aicode(cfg: &mut AicodeConfig) {
+fn validate_aicode(cfg: &mut AicodeConfig) -> Result<(), String> {
     // Trimmed, and blank is unset, like the other two account selectors.
     cfg.account_email = cfg
         .account_email
@@ -623,8 +630,9 @@ fn validate_aicode(cfg: &mut AicodeConfig) {
             validate_licence_overrides("[aicode.models]", &mut models.region, &mut models.project);
         }
     }
+    let listed = cfg.accounts.len();
     let mut seen = std::collections::HashSet::new();
-    let mut kept = Vec::with_capacity(cfg.accounts.len());
+    let mut kept = Vec::with_capacity(listed);
     for mut slot in cfg.accounts.drain(..) {
         slot.email = slot.email.trim().to_string();
         if slot.email.is_empty() {
@@ -666,15 +674,29 @@ fn validate_aicode(cfg: &mut AicodeConfig) {
         kept.push(slot);
     }
     cfg.accounts = kept;
+    refuse_emptied_pool("[[aicode.accounts]]", listed, cfg.accounts.len())
+}
+
+/// A list the user wrote that nothing survived from. Left empty it would read as
+/// no list at all, and requests would go to a credential they never named.
+fn refuse_emptied_pool(table: &str, listed: usize, kept: usize) -> Result<(), String> {
+    if listed > 0 && kept == 0 {
+        return Err(format!(
+            "{table} has no usable entry: each needs a non-empty `email`, \
+             and a `project`, if set, must be a valid project id"
+        ));
+    }
+    Ok(())
 }
 
 fn trim_non_empty(v: Option<String>) -> Option<String> {
     v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
-fn validate_account_slots(table: &str, accounts: &mut Vec<AccountSlot>) {
+fn validate_account_slots(table: &str, accounts: &mut Vec<AccountSlot>) -> Result<(), String> {
+    let listed = accounts.len();
     let mut seen = std::collections::HashSet::new();
-    let mut kept = Vec::with_capacity(accounts.len());
+    let mut kept = Vec::with_capacity(listed);
     for mut slot in accounts.drain(..) {
         slot.email = slot.email.trim().to_string();
         if slot.email.is_empty() {
@@ -705,20 +727,21 @@ fn validate_account_slots(table: &str, accounts: &mut Vec<AccountSlot>) {
         kept.push(slot);
     }
     *accounts = kept;
+    refuse_emptied_pool(table, listed, accounts.len())
 }
 
-fn validate_gemini_cli(cfg: &mut GeminiCliConfig) {
-    validate_account_slots("[[gemini_cli.accounts]]", &mut cfg.accounts);
+fn validate_gemini_cli(cfg: &mut GeminiCliConfig) -> Result<(), String> {
+    validate_account_slots("[[gemini_cli.accounts]]", &mut cfg.accounts)
 }
 
 /// Blank counts as unset, like a blank `oauth_token`.
-fn validate_antigravity(cfg: &mut AntigravityConfig) {
+fn validate_antigravity(cfg: &mut AntigravityConfig) -> Result<(), String> {
     cfg.account_email = cfg
         .account_email
         .take()
         .map(|e| e.trim().to_string())
         .filter(|e| !e.is_empty());
-    validate_account_slots("[[antigravity.accounts]]", &mut cfg.accounts);
+    validate_account_slots("[[antigravity.accounts]]", &mut cfg.accounts)
 }
 
 fn validate_licence_overrides(table: &str, region: &mut Option<String>, project: &mut Option<String>) {
@@ -1108,7 +1131,7 @@ mod tests {
             "project = \"seat-proj\"\n[models]\naccount_email = \" me@example.com \"\nproject = \"my/proj\"\nregion = \"us.evil\"\nuser_tier = \"gcp-ge-plus-tier\"",
         )
         .unwrap();
-        validate_aicode(&mut cfg);
+        validate_aicode(&mut cfg).unwrap();
         assert_eq!(cfg.project.as_deref(), Some("seat-proj"));
         let m = cfg.models.expect("a named account keeps the table");
         assert_eq!(m.account_email, "me@example.com");
@@ -1121,7 +1144,7 @@ mod tests {
     #[test]
     fn a_padded_region_is_kept_like_a_padded_project() {
         let mut cfg: AicodeConfig = toml::from_str("region = \" us \"\nproject = \" p \"").unwrap();
-        validate_aicode(&mut cfg);
+        validate_aicode(&mut cfg).unwrap();
         assert_eq!(cfg.region.as_deref().map(str::trim), Some("us"));
         assert_eq!(cfg.project.as_deref().map(str::trim), Some("p"));
     }
@@ -1129,20 +1152,20 @@ mod tests {
     #[test]
     fn seat_email_is_trimmed_and_blank_is_unset() {
         let mut cfg: AicodeConfig = toml::from_str("account_email = \" seat@example.com \"").unwrap();
-        validate_aicode(&mut cfg);
+        validate_aicode(&mut cfg).unwrap();
         assert_eq!(cfg.account_email.as_deref(), Some("seat@example.com"));
         let mut cfg: AicodeConfig = toml::from_str("account_email = \"  \"").unwrap();
-        validate_aicode(&mut cfg);
+        validate_aicode(&mut cfg).unwrap();
         assert_eq!(cfg.account_email, None);
     }
 
     #[test]
     fn antigravity_email_is_trimmed_and_blank_is_unset() {
         let mut cfg: AntigravityConfig = toml::from_str("account_email = \" me@example.com \"").unwrap();
-        validate_antigravity(&mut cfg);
+        validate_antigravity(&mut cfg).unwrap();
         assert_eq!(cfg.account_email.as_deref(), Some("me@example.com"));
         let mut cfg: AntigravityConfig = toml::from_str("account_email = \"  \"").unwrap();
-        validate_antigravity(&mut cfg);
+        validate_antigravity(&mut cfg).unwrap();
         assert_eq!(cfg.account_email, None);
     }
 
@@ -1150,7 +1173,7 @@ mod tests {
     fn aicode_models_table_without_an_account_is_rejected_or_dropped() {
         assert!(toml::from_str::<AicodeConfig>("[models]\nproject = \"p\"").is_err());
         let mut cfg: AicodeConfig = toml::from_str("[models]\naccount_email = \"  \"").unwrap();
-        validate_aicode(&mut cfg);
+        validate_aicode(&mut cfg).unwrap();
         assert!(cfg.models.is_none());
         assert!(AicodeConfig::default().models.is_none());
     }
@@ -1176,7 +1199,7 @@ mod tests {
             "#,
         )
         .unwrap();
-        validate_gemini_cli(&mut cli);
+        validate_gemini_cli(&mut cli).unwrap();
         assert_eq!(
             cli.accounts,
             vec![
@@ -1206,7 +1229,7 @@ mod tests {
             "#,
         )
         .unwrap();
-        validate_antigravity(&mut ag);
+        validate_antigravity(&mut ag).unwrap();
         assert_eq!(ag.account_email.as_deref(), Some("fallback@example.com"));
         assert_eq!(
             ag.accounts,
@@ -1232,7 +1255,7 @@ mod tests {
             "#,
         )
         .unwrap();
-        validate_aicode(&mut ai);
+        validate_aicode(&mut ai).unwrap();
         assert_eq!(
             ai.accounts,
             vec![
@@ -1250,6 +1273,23 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn an_account_list_with_nothing_usable_is_an_error() {
+        let mut cli: GeminiCliConfig =
+            toml::from_str("[[accounts]]\nemail = \"a@example.com\"\nproject = \"bad/proj\"")
+                .unwrap();
+        assert!(validate_gemini_cli(&mut cli).is_err());
+        let mut ag: AntigravityConfig = toml::from_str("[[accounts]]\nemail = \" \"").unwrap();
+        assert!(validate_antigravity(&mut ag).is_err());
+        let mut ai: AicodeConfig =
+            toml::from_str("[[accounts]]\nemail = \"a@example.com\"\nproject = \"bad/proj\"")
+                .unwrap();
+        assert!(validate_aicode(&mut ai).is_err());
+        // An empty list is how automatic selection is asked for.
+        let mut none: GeminiCliConfig = toml::from_str("accounts = []").unwrap();
+        assert!(validate_gemini_cli(&mut none).is_ok());
     }
 
     #[test]
