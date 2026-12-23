@@ -263,25 +263,23 @@ pub async fn try_handle(
     }
 }
 
-/// Everything the send step needs. The `aicode` and `send_as` fields exist
-/// because that provider's URL is built from the *licence* rather than the
-/// provider name, and because its `countTokens` is served by a different
-/// upstream entirely — neither of which fits in a payload + token pair.
-struct Prepared {
-    payload: Vec<u8>,
-    access_token: String,
-    /// `Some` only on the aicode generate path: resolved licence + trajectory
-    /// id, both needed at send time (URL and headers), not at translate time.
-    aicode: Option<(aicode::Target, String)>,
-    /// Which provider [`provider::send_request`] should shape the call as, when
-    /// `aicode` is `None`. Differs from the routed provider only for aicode's
-    /// borrowed `countTokens`.
-    send_as: &'static str,
-    /// The model to shape that call with. Normally the routed model, but empty
-    /// on aicode's borrowed `countTokens`: the experience name is not a
-    /// gemini-cli model, and for that provider this value lands in the
-    /// `User-Agent`. Matches what the `/v1beta` path sends.
-    send_model: String,
+fn account_error(provider: &str, err: creds::AccountError) -> Response<ProxyBody> {
+    match err {
+        creds::AccountError::NoCredential => error_response(
+            StatusCode::UNAUTHORIZED,
+            &format!(
+                "No credential for provider '{provider}'. Run `claude-proxy login {}`.",
+                login_name(provider)
+            ),
+            "authentication_error",
+        ),
+        creds::AccountError::Selection(msg) => {
+            error_response(StatusCode::UNAUTHORIZED, &msg, "authentication_error")
+        }
+        creds::AccountError::RefreshFailed(msg) | creds::AccountError::OnboardFailed(msg) => {
+            error_response(StatusCode::BAD_GATEWAY, &msg, "api_error")
+        }
+    }
 }
 
 /// Map an [`aicode::AicodeError`] onto the Anthropic error envelope.
@@ -295,153 +293,23 @@ fn aicode_error(e: &aicode::AicodeError) -> Response<ProxyBody> {
     error_response(status, &e.to_string(), kind)
 }
 
-/// Pick the account for `provider`, refresh its token, and translate the
-/// Anthropic `body` into the provider envelope for `action`. Returns the
-/// serialized envelope + a fresh access token, or an Anthropic error response.
-/// Shared by messages + count_tokens.
-async fn prepare(
-    req: &Value,
-    provider: &str,
-    bare_model: &str,
-    action: &str,
-    client: &reqwest::Client,
-    state: &Arc<GeminiState>,
-) -> Result<Prepared, Response<ProxyBody>> {
-    if provider == models::VERTEX {
-        let access_token = match creds::get_vertex_token().await {
-            Ok(t) => t,
-            Err(e) => {
-                warn!("anthropic: Vertex token fetch failed: {}", e);
-                return Err(error_response(
-                    StatusCode::BAD_GATEWAY,
-                    &format!("Auth refresh failed: {e}"),
-                    "api_error",
-                ));
-            }
-        };
-        let gemini_body = atr::claude_to_gemini(req);
-        let gemini_bytes = serde_json::to_vec(&gemini_body).unwrap_or_default();
-        return Ok(Prepared {
-            payload: gemini_bytes,
-            access_token,
-            aicode: None,
-            send_as: models::VERTEX,
-            send_model: bare_model.to_string(),
-        });
-    }
-
-    if provider == models::AICODE {
-        let cfg = state
-            .aicode
-            .as_ref()
-            .ok_or_else(|| aicode_error(&aicode::AicodeError::Disabled))?;
-        let gemini_body = atr::claude_to_gemini(req);
-        let gemini_bytes = serde_json::to_vec(&gemini_body).unwrap_or_default();
-
-        // `businessaicode` has no `countTokens`. Borrow gemini-cli's endpoint on
-        // the same credential: `strip_for_count_tokens` drops `model` and
-        // `project`, so the experience name never reaches the wire and no
-        // licence is spent. It needs the *account* only — resolving the licence
-        // first would make a token count pay for discovery it never uses.
-        if action == "countTokens" {
-            let account = aicode::resolve_account(cfg, &state.auth_dirs)
-                .await
-                .map_err(|e| {
-                    warn!("aicode: {}", e);
-                    aicode_error(&e)
-                })?;
-            let access_token = creds::ensure_fresh(&account).await.map_err(|e| {
-                warn!("aicode: token refresh failed for {}: {}", account.email, e);
-                aicode_error(&aicode::AicodeError::Refresh(format!(
-                    "Auth refresh failed: {e}"
-                )))
-            })?;
-            let payload = translate::gemini_to_gemini_cli(&gemini_bytes, "", "", "countTokens");
-            return Ok(Prepared {
-                payload: serde_json::to_vec(&payload).unwrap_or_default(),
-                access_token,
-                aicode: None,
-                send_as: models::GEMINI_CLI,
-                send_model: String::new(),
-            });
+/// Prepare a `vertex` request (the `gemini-cli`, `antigravity`, and `aicode`
+/// paths go through the rotation helpers directly).
+async fn prepare_vertex(req: &Value) -> Result<(Vec<u8>, String), Response<ProxyBody>> {
+    let access_token = match creds::get_vertex_token().await {
+        Ok(t) => t,
+        Err(e) => {
+            warn!("anthropic: Vertex token fetch failed: {}", e);
+            return Err(error_response(
+                StatusCode::BAD_GATEWAY,
+                &format!("Auth refresh failed: {e}"),
+                "api_error",
+            ));
         }
-
-        let (target, access_token) = aicode::resolve(client, cfg, &state.auth_dirs)
-            .await
-            .map_err(|e| {
-                warn!("aicode: {}", e);
-                aicode_error(&e)
-            })?;
-
-        let (payload, trajectory) =
-            translate::gemini_to_aicode(&gemini_bytes, bare_model, &target.user_tier);
-
-        info!(
-            "Anthropic {} -> provider=aicode experience={} project={} location={} tier={} (account {})",
-            action, bare_model, target.project, target.location, target.user_tier, target.email
-        );
-
-        return Ok(Prepared {
-            payload: serde_json::to_vec(&payload).unwrap_or_default(),
-            access_token,
-            aicode: Some((target, trajectory)),
-            send_as: models::AICODE,
-            send_model: bare_model.to_string(),
-        });
-    }
-
-    let (account, access_token) =
-        match creds::resolve_account("anthropic", provider, &state.auth_dirs, state.choice(provider)).await {
-            Ok(v) => v,
-            Err(creds::AccountError::NoCredential) => {
-                return Err(error_response(
-                    StatusCode::UNAUTHORIZED,
-                    &format!(
-                        "No credential for provider '{provider}'. Run `claude-proxy login {}`.",
-                        login_name(provider)
-                    ),
-                    "authentication_error",
-                ))
-            }
-            Err(creds::AccountError::Selection(msg)) => {
-                return Err(error_response(
-                    StatusCode::UNAUTHORIZED,
-                    &msg,
-                    "authentication_error",
-                ))
-            }
-            Err(creds::AccountError::RefreshFailed(msg)) => {
-                return Err(error_response(StatusCode::BAD_GATEWAY, &msg, "api_error"))
-            }
-            Err(creds::AccountError::OnboardFailed(msg)) => {
-                return Err(error_response(StatusCode::BAD_GATEWAY, &msg, "api_error"))
-            }
-        };
-
+    };
     let gemini_body = atr::claude_to_gemini(req);
     let gemini_bytes = serde_json::to_vec(&gemini_body).unwrap_or_default();
-    let payload = if provider == models::ANTIGRAVITY {
-        translate::gemini_to_antigravity(&gemini_bytes, bare_model, &account.project_id, action)
-    } else {
-        translate::gemini_to_gemini_cli(&gemini_bytes, bare_model, &account.project_id, action)
-    };
-
-    info!(
-        "Anthropic {} -> provider={} model={} (account {})",
-        action, provider, bare_model, account.email
-    );
-
-    Ok(Prepared {
-        payload: serde_json::to_vec(&payload).unwrap_or_default(),
-        access_token,
-        aicode: None,
-        send_as: if provider == models::ANTIGRAVITY {
-            models::ANTIGRAVITY
-        } else {
-            models::GEMINI_CLI
-        },
-        send_model: bare_model.to_string(),
-    })
+    Ok((gemini_bytes, access_token))
 }
 
 /// Vertex's Claude endpoints (`rawPredict`/`streamRawPredict`/
@@ -606,38 +474,75 @@ async fn handle_messages(
         "generateContent"
     };
 
-    let prepared = match prepare(&req, provider_name, bare_model, action, client, state).await {
-        Ok(v) => v,
-        Err(resp) => return resp,
+    let (send, slot_meta) = if matches!(provider_name, models::GEMINI_CLI | models::ANTIGRAVITY) {
+        let gemini_body = atr::claude_to_gemini(&req);
+        let gemini_bytes = serde_json::to_vec(&gemini_body).unwrap_or_default();
+        let payload = if provider_name == models::ANTIGRAVITY {
+            translate::gemini_to_antigravity(&gemini_bytes, bare_model, "", action)
+        } else {
+            translate::gemini_to_gemini_cli(&gemini_bytes, bare_model, "", action)
+        };
+        match super::send_provider_with_rotation(
+            "anthropic",
+            client,
+            state,
+            provider_name,
+            bare_model,
+            payload,
+            action,
+            stream,
+        )
+        .await
+        {
+            Ok((resp, _, meta)) => (Ok(resp), Some(meta)),
+            Err(super::GeminiSendError::Account(e)) => {
+                return account_error(provider_name, e);
+            }
+            Err(super::GeminiSendError::Transport(e)) => (Err(e), None),
+        }
+    } else if provider_name == models::AICODE {
+        let cfg = match state.aicode.as_ref() {
+            Some(c) => c,
+            None => return aicode_error(&aicode::AicodeError::Disabled),
+        };
+        let gemini_body = atr::claude_to_gemini(&req);
+        let gemini_bytes = serde_json::to_vec(&gemini_body).unwrap_or_default();
+        match super::send_aicode_with_rotation(
+            "anthropic",
+            client,
+            cfg,
+            state,
+            bare_model,
+            &gemini_bytes,
+            action,
+            stream,
+        )
+        .await
+        {
+            Ok((resp, _, meta)) => (Ok(resp), Some(meta)),
+            Err(super::AicodeSendError::Aicode(e)) => {
+                return aicode_error(&e);
+            }
+            Err(super::AicodeSendError::Transport(e)) => (Err(e), None),
+        }
+    } else {
+        let (payload, access_token) = match prepare_vertex(&req).await {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+        let r = provider::send_request(
+            client,
+            models::VERTEX,
+            bare_model,
+            &access_token,
+            payload,
+            action,
+            stream,
+        )
+        .await;
+        (r, None)
     };
     let maps = ToolMaps::from_request(&req);
-
-    let send = match &prepared.aicode {
-        Some((target, trajectory)) => {
-            aicode::send_request(
-                client,
-                target,
-                &prepared.access_token,
-                prepared.payload,
-                action,
-                stream,
-                trajectory,
-            )
-            .await
-        }
-        None => {
-            provider::send_request(
-                client,
-                prepared.send_as,
-                &prepared.send_model,
-                &prepared.access_token,
-                prepared.payload,
-                action,
-                stream,
-            )
-            .await
-        }
-    };
     let resp = match send {
         Ok(r) => r,
         Err(e) => {
@@ -656,18 +561,17 @@ async fn handle_messages(
     let status = resp.status();
     if !status.is_success() {
         let raw = resp.bytes().await.unwrap_or_default();
-        warn!(
-            "anthropic: upstream {} for {}: {}",
-            status,
+        super::log_upstream_failure(
+            "anthropic",
+            provider_name,
             bare_model,
-            String::from_utf8_lossy(&raw)
+            status,
+            slot_meta.as_ref(),
+            &raw,
         );
         let code = StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-        return error_response(
-            code,
-            &format!("Upstream error: {}", String::from_utf8_lossy(&raw)),
-            upstream_error_type(code),
-        );
+        let msg = super::upstream_error_message(slot_meta.as_ref(), &raw);
+        return error_response(code, &msg, upstream_error_type(code));
     }
 
     if stream {
@@ -774,42 +678,118 @@ async fn handle_count_tokens(
         }
     }
 
-    let prepared =
-        match prepare(&req, provider_name, bare_model, "countTokens", client, state).await {
+    let (resp, slot_meta) = if matches!(provider_name, models::GEMINI_CLI | models::ANTIGRAVITY) {
+        let gemini_body = atr::claude_to_gemini(&req);
+        let gemini_bytes = serde_json::to_vec(&gemini_body).unwrap_or_default();
+        let payload = if provider_name == models::ANTIGRAVITY {
+            translate::gemini_to_antigravity(&gemini_bytes, bare_model, "", "countTokens")
+        } else {
+            translate::gemini_to_gemini_cli(&gemini_bytes, bare_model, "", "countTokens")
+        };
+        match super::send_provider_with_rotation(
+            "anthropic",
+            client,
+            state,
+            provider_name,
+            bare_model,
+            payload,
+            "countTokens",
+            false,
+        )
+        .await
+        {
+            Ok((r, _, meta)) => (r, Some(meta)),
+            Err(super::GeminiSendError::Account(e)) => {
+                return account_error(provider_name, e);
+            }
+            Err(super::GeminiSendError::Transport(e)) => {
+                warn!("anthropic: countTokens upstream failed: {}", e);
+                return error_response(
+                    StatusCode::BAD_GATEWAY,
+                    &format!("Upstream error: {e}"),
+                    "api_error",
+                );
+            }
+        }
+    } else if provider_name == models::AICODE {
+        let cfg = match state.aicode.as_ref() {
+            Some(c) => c,
+            None => return aicode_error(&aicode::AicodeError::Disabled),
+        };
+        let gemini_body = atr::claude_to_gemini(&req);
+        let gemini_bytes = serde_json::to_vec(&gemini_body).unwrap_or_default();
+        let payload = translate::gemini_to_gemini_cli(&gemini_bytes, "", "", "countTokens");
+        let bytes = serde_json::to_vec(&payload).unwrap_or_default();
+        match super::send_aicode_count_tokens_with_rotation(
+            "anthropic",
+            client,
+            cfg,
+            state,
+            bytes,
+        )
+        .await
+        {
+            Ok((r, _, meta)) => (r, Some(meta)),
+            Err(super::AicodeSendError::Aicode(e)) => {
+                return aicode_error(&e);
+            }
+            Err(super::AicodeSendError::Transport(e)) => {
+                warn!("anthropic: countTokens upstream failed: {}", e);
+                return error_response(
+                    StatusCode::BAD_GATEWAY,
+                    &format!("Upstream error: {e}"),
+                    "api_error",
+                );
+            }
+        }
+    } else {
+        let (payload, access_token) = match prepare_vertex(&req).await {
             Ok(v) => v,
             Err(resp) => return resp,
         };
 
-    let resp = match provider::send_request(
-        client,
-        prepared.send_as,
-        &prepared.send_model,
-        &prepared.access_token,
-        prepared.payload,
-        "countTokens",
-        false,
-    )
-    .await
-    {
-        Ok(r) => r,
-        Err(e) => {
-            warn!("anthropic: countTokens upstream failed: {}", e);
-            return error_response(
-                StatusCode::BAD_GATEWAY,
-                &format!("Upstream error: {e}"),
-                "api_error",
-            );
+        match provider::send_request(
+            client,
+            models::VERTEX,
+            bare_model,
+            &access_token,
+            payload,
+            "countTokens",
+            false,
+        )
+        .await
+        {
+            Ok(r) => (r, None),
+            Err(e) => {
+                warn!("anthropic: countTokens upstream failed: {}", e);
+                return error_response(
+                    StatusCode::BAD_GATEWAY,
+                    &format!("Upstream error: {e}"),
+                    "api_error",
+                );
+            }
         }
     };
 
-    if !resp.status().is_success() {
-        let code = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let status = resp.status();
+    if !status.is_success() {
+        let code = StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
         let raw = resp.bytes().await.unwrap_or_default();
-        return error_response(
-            code,
-            &format!("Upstream error: {}", String::from_utf8_lossy(&raw)),
-            upstream_error_type(code),
+        let log_model = if provider_name == models::AICODE {
+            "countTokens"
+        } else {
+            bare_model
+        };
+        super::log_upstream_failure(
+            "anthropic",
+            provider_name,
+            log_model,
+            status,
+            slot_meta.as_ref(),
+            &raw,
         );
+        let msg = super::upstream_error_message(slot_meta.as_ref(), &raw);
+        return error_response(code, &msg, upstream_error_type(code));
     }
 
     let raw = match resp.bytes().await {

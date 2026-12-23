@@ -229,7 +229,33 @@ models_file = "~/.config/claude-proxy/models.json"
 account_email = "you@example.com"
 ```
 
-With one credential on disk it is not needed. With several and no `account_email`, the request is refused with a 401 naming the accounts found, because the credential scan is an unsorted directory walk (`creds::select_account`, `Choice::Email`) and picking by position would spend a different account from one run to the next. A configured email that no credential has is refused the same way, never substituted. One login stored in both auth dirs counts as one account, not two, and the earlier dir's file is used. It applies to every surface that serves `antigravity/*` (`/v1beta`, `/v1/messages`, `/v1/chat/completions`) and to the antigravity half of `GET /v1beta/models`, where a refusal is logged as a warning and that half falls back like any failed fetch instead of failing the listing. `gemini-cli` has no such selector and still takes the first credential found (`Choice::First`). `aicode` is separate: its seat is `[aicode] account_email` and its listing `[aicode.models] account_email`.
+With one credential on disk it is not needed. With several and no `account_email`, the request is refused with a 401 naming the accounts found, because the credential scan is an unsorted directory walk (`creds::select_account`, `Choice::Email`) and picking by position would spend a different account from one run to the next. A configured email that no credential has is refused the same way, never substituted. One login stored in both auth dirs counts as one account, not two, and the earlier dir's file is used. It applies to every surface that serves `antigravity/*` (`/v1beta`, `/v1/messages`, `/v1/chat/completions`) and to the antigravity half of `GET /v1beta/models`, where a refusal is logged as a warning and that half falls back like any failed fetch instead of failing the listing. To rotate across multiple `antigravity` accounts on `429`/`401`/`403` instead of pinning one, configure `[[antigravity.accounts]]` below (when non-empty, `account_email` is ignored). `gemini-cli` takes the first credential found (`Choice::First`) unless `[[gemini_cli.accounts]]` is configured below. `aicode` is separate: its seat is `[aicode] account_email` (or `[[aicode.accounts]]` for sticky rotation) and its listing `[aicode.models] account_email`.
+
+### Sticky rotation for `gemini-cli`, `antigravity`, and `aicode`
+
+Configure ordered `(email, project)` sequences under `[[gemini_cli.accounts]]`, `[[antigravity.accounts]]`, or `[[aicode.accounts]]`. Each provider keeps its own in-memory sticky ring cursor (`creds::SeatCursor`, `AtomicUsize` with `compare_exchange`): requests start at slot `0`, stay on the active slot across requests, and advance to `(idx + 1) % len` on HTTP `429`, `401`, or `403` (or a slot credential, refresh, or licence failure when `len > 1`). Concurrent failures on the same slot advance once instead of double-skipping, and a single request tries each slot at most once before returning the last error. Every failing slot emits a `WARN` line containing `slot-failure provider=<p> slot=X/Y account=<email> project=<proj>` (with `stage=auth|licence|onboard|disabled` before send, or `status=<code> model=<m>` on upstream failure); `/v1/messages` and `/v1/chat/completions` include `(slot=X/Y account=... project=...)` in upstream error messages, while `/v1beta` keeps Google's raw error JSON untouched.
+
+```toml
+[[gemini_cli.accounts]]
+email = "first@example.com"
+project = "my-gcp-project-a"
+
+[[gemini_cli.accounts]]
+email = "first@example.com"
+project = "my-gcp-project-b" # overrides project_id in memory only; disk file untouched
+
+[[gemini_cli.accounts]]
+email = "second@example.com" # project omitted -> uses stored project_id
+
+[[antigravity.accounts]]
+email = "ag-first@example.com"
+# optional: project = "my-gcp-project"
+
+[[antigravity.accounts]]
+email = "ag-second@example.com"
+```
+
+When `[[gemini_cli.accounts]]` or `[[antigravity.accounts]]` is non-empty, only the listed slots are used across `/v1beta`, `/v1/messages`, `/v1/chat/completions`, and `GET /v1beta/models`; a `project` override applies in memory only and skips `lazy_onboard` without modifying the credential file. `[[aicode.accounts]]` accepts optional `project`, `region`, and `user_tier` per entry, overrides the flat `[aicode]` fields when non-empty, keeps its own independent cursor, and rotates both generation and borrowed `countTokens` requests. (When `[aicode.models]` is unset, the listing uses the first configured seat.)
 
 Client `User-Agent`s are hardcoded to match the real clients (gemini-cli embeds the
 per-request model; antigravity is a fixed literal) — there is no version knob, since the

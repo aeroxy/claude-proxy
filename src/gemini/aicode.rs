@@ -465,6 +465,26 @@ fn select_licence(
     ))
 }
 
+/// Expand `[aicode]` into the ordered seat configs to try. When
+/// `[[aicode.accounts]]` is empty, returns the single flat `[aicode]` config
+/// so existing setups behave identically.
+pub fn seat_configs(cfg: &AicodeConfig) -> Vec<AicodeConfig> {
+    if cfg.accounts.is_empty() {
+        return vec![cfg.clone()];
+    }
+    cfg.accounts
+        .iter()
+        .map(|slot| AicodeConfig {
+            account_email: Some(slot.email.clone()),
+            project: slot.project.clone(),
+            region: slot.region.clone(),
+            user_tier: slot.user_tier.clone(),
+            models: None,
+            accounts: Vec::new(),
+        })
+        .collect()
+}
+
 /// Resolve the account, its token, and the licence triple for one request.
 /// Config wins over discovery on every field, so a stale or multi-licence
 /// answer is always overridable; discovery is an optimisation, never the only
@@ -748,6 +768,7 @@ async fn listing_source(
             region: m.region.clone(),
             user_tier: m.user_tier.clone(),
             models: None,
+            accounts: Vec::new(),
         };
         // Discovery and the catalogue send with this one credential, so one
         // refresh serves both: a token discovery refreshed and then dropped
@@ -761,10 +782,12 @@ async fn listing_source(
 
     // Not `resolve`: this call sends with the seat holder's antigravity
     // credential, so the gemini-cli token is refreshed only if discovery runs.
-    let seat = resolve_account(cfg, auth_dirs)
+    let first_seat = seat_configs(cfg);
+    let seat_cfg = &first_seat[0];
+    let seat = resolve_account(seat_cfg, auth_dirs)
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))?;
-    let target = resolve_target(client, cfg, &seat, None, Table::Seat)
+    let target = resolve_target(client, seat_cfg, &seat, None, Table::Seat)
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     let account = antigravity_account_for(antigravity_accounts().await, &target.email)

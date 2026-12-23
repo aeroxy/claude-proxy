@@ -76,16 +76,41 @@ pub struct ProxyConfig {
     /// `antigravity/*` account selection. See [`AntigravityConfig`].
     #[serde(default)]
     pub antigravity: AntigravityConfig,
+    /// `gemini-cli/*` ordered account/project sequence for sticky 429 rotation.
+    /// Empty `accounts` keeps the historical single-account `Choice::First` behavior.
+    #[serde(default)]
+    pub gemini_cli: GeminiCliConfig,
 }
 
-/// `[antigravity]` - which stored `antigravity` credential serves `antigravity/*`.
-/// With one credential on disk nothing is needed. With several, the choice is
-/// refused unless this names one, because the scan order is a filesystem walk:
-/// picking by position would spend a different account from one run to the next.
+/// `[gemini_cli]` - ordered `(email, project)` sequence for `gemini-cli/*`.
+/// Starts at slot 0, advances to the next slot on HTTP 429/401/403 (wrapping
+/// around), and stays there until the next failure.
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct GeminiCliConfig {
+    #[serde(default)]
+    pub accounts: Vec<AccountSlot>,
+}
+
+/// One slot in `[[gemini_cli.accounts]]` or `[[antigravity.accounts]]`.
+/// `project` overrides the credential file's `project_id` in memory only,
+/// leaving the file untouched on disk.
+#[derive(Debug, Deserialize, Clone, Default, PartialEq, Eq)]
+pub struct AccountSlot {
+    pub email: String,
+    #[serde(default)]
+    pub project: Option<String>,
+}
+
+/// `[antigravity]` - which stored `antigravity` credential(s) serve `antigravity/*`.
+/// When `accounts` is non-empty, rotates in order on HTTP 429/401/403 (ignoring
+/// `account_email`). When `accounts` is empty, one credential needs no config,
+/// and several are refused unless `account_email` names one.
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct AntigravityConfig {
     #[serde(default)]
     pub account_email: Option<String>,
+    #[serde(default)]
+    pub accounts: Vec<AccountSlot>,
 }
 
 /// `[aicode]` — every field is an override for something the proxy can
@@ -113,6 +138,23 @@ pub struct AicodeConfig {
     /// from, when that should not be the seat holder.
     #[serde(default)]
     pub models: Option<AicodeModelsConfig>,
+    /// Ordered seat sequence (`[[aicode.accounts]]`). When non-empty, starts at
+    /// slot 0, advances to the next slot on HTTP 429 (wrapping around), and stays
+    /// there until the next 429. When empty, uses the flat fields above.
+    #[serde(default)]
+    pub accounts: Vec<AicodeAccountSlot>,
+}
+
+/// One seat in `[[aicode.accounts]]`.
+#[derive(Debug, Deserialize, Clone, Default, PartialEq, Eq)]
+pub struct AicodeAccountSlot {
+    pub email: String,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub region: Option<String>,
+    #[serde(default)]
+    pub user_tier: Option<String>,
 }
 
 /// `[aicode.models]` - the account and licence the model listing is fetched
@@ -457,6 +499,7 @@ pub fn load_config(path_override: Option<PathBuf>) -> ProxyConfig {
                     validate_aicode(aicode);
                 }
                 validate_antigravity(&mut config.antigravity);
+                validate_gemini_cli(&mut config.gemini_cli);
                 // Collected first: `validate_cline` takes `&mut config.cline`,
                 // which rules out borrowing `config.openai` alongside it.
                 let openai_names: Vec<String> =
@@ -580,6 +623,92 @@ fn validate_aicode(cfg: &mut AicodeConfig) {
             validate_licence_overrides("[aicode.models]", &mut models.region, &mut models.project);
         }
     }
+    let mut seen = std::collections::HashSet::new();
+    let mut kept = Vec::with_capacity(cfg.accounts.len());
+    for mut slot in cfg.accounts.drain(..) {
+        slot.email = slot.email.trim().to_string();
+        if slot.email.is_empty() {
+            warn!("[[aicode.accounts]] entry has empty `email`; ignoring it");
+            continue;
+        }
+        slot.project = trim_non_empty(slot.project.take());
+        slot.region = trim_non_empty(slot.region.take());
+        slot.user_tier = trim_non_empty(slot.user_tier.take());
+        if let Some(p) = slot.project.as_deref() {
+            if !crate::gemini::aicode::valid_project(p) {
+                warn!(
+                    "[[aicode.accounts]] entry for '{}' has invalid project {:?}; dropping the slot",
+                    slot.email, p
+                );
+                continue;
+            }
+        }
+        if let Some(r) = slot.region.as_deref() {
+            if !crate::gemini::aicode::valid_location(r) {
+                warn!(
+                    "[[aicode.accounts]] entry for '{}' has invalid region {:?}; ignoring it and falling back to discovery",
+                    slot.email, r
+                );
+                slot.region = None;
+            }
+        }
+        let key = (
+            slot.email.to_ascii_lowercase(),
+            slot.project.as_deref().map(str::to_ascii_lowercase),
+        );
+        if !seen.insert(key) {
+            warn!(
+                "[[aicode.accounts]] duplicate slot ({}, {:?}); keeping the first entry",
+                slot.email, slot.project
+            );
+            continue;
+        }
+        kept.push(slot);
+    }
+    cfg.accounts = kept;
+}
+
+fn trim_non_empty(v: Option<String>) -> Option<String> {
+    v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+fn validate_account_slots(table: &str, accounts: &mut Vec<AccountSlot>) {
+    let mut seen = std::collections::HashSet::new();
+    let mut kept = Vec::with_capacity(accounts.len());
+    for mut slot in accounts.drain(..) {
+        slot.email = slot.email.trim().to_string();
+        if slot.email.is_empty() {
+            warn!("{table} entry has empty `email`; ignoring it");
+            continue;
+        }
+        slot.project = trim_non_empty(slot.project.take());
+        if let Some(p) = slot.project.as_deref() {
+            if !crate::gemini::aicode::valid_project(p) {
+                warn!(
+                    "{table} entry for '{}' has invalid project {:?}; dropping the slot",
+                    slot.email, p
+                );
+                continue;
+            }
+        }
+        let key = (
+            slot.email.to_ascii_lowercase(),
+            slot.project.as_deref().map(str::to_ascii_lowercase),
+        );
+        if !seen.insert(key) {
+            warn!(
+                "{table} duplicate slot ({}, {:?}); keeping the first entry",
+                slot.email, slot.project
+            );
+            continue;
+        }
+        kept.push(slot);
+    }
+    *accounts = kept;
+}
+
+fn validate_gemini_cli(cfg: &mut GeminiCliConfig) {
+    validate_account_slots("[[gemini_cli.accounts]]", &mut cfg.accounts);
 }
 
 /// Blank counts as unset, like a blank `oauth_token`.
@@ -589,6 +718,7 @@ fn validate_antigravity(cfg: &mut AntigravityConfig) {
         .take()
         .map(|e| e.trim().to_string())
         .filter(|e| !e.is_empty());
+    validate_account_slots("[[antigravity.accounts]]", &mut cfg.accounts);
 }
 
 fn validate_licence_overrides(table: &str, region: &mut Option<String>, project: &mut Option<String>) {
@@ -1023,6 +1153,103 @@ mod tests {
         validate_aicode(&mut cfg);
         assert!(cfg.models.is_none());
         assert!(AicodeConfig::default().models.is_none());
+    }
+
+    #[test]
+    fn gemini_cli_and_aicode_accounts_are_trimmed_validated_and_deduped() {
+        let mut cli: GeminiCliConfig = toml::from_str(
+            r#"
+            [[accounts]]
+            email = "  "
+            [[accounts]]
+            email = " Alice@Example.com "
+            project = " proj-a "
+            [[accounts]]
+            email = "alice@example.com"
+            project = "Proj-A"
+            [[accounts]]
+            email = "alice@example.com"
+            project = "bad/proj"
+            [[accounts]]
+            email = "bob@example.com"
+            project = "  "
+            "#,
+        )
+        .unwrap();
+        validate_gemini_cli(&mut cli);
+        assert_eq!(
+            cli.accounts,
+            vec![
+                AccountSlot {
+                    email: "Alice@Example.com".into(),
+                    project: Some("proj-a".into()),
+                },
+                AccountSlot {
+                    email: "bob@example.com".into(),
+                    project: None,
+                },
+            ]
+        );
+
+        let mut ag: AntigravityConfig = toml::from_str(
+            r#"
+            account_email = " fallback@example.com "
+            [[accounts]]
+            email = " first@example.com "
+            project = " proj-1 "
+            [[accounts]]
+            email = "FIRST@example.com"
+            project = "Proj-1"
+            [[accounts]]
+            email = "second@example.com"
+            project = "bad/proj"
+            "#,
+        )
+        .unwrap();
+        validate_antigravity(&mut ag);
+        assert_eq!(ag.account_email.as_deref(), Some("fallback@example.com"));
+        assert_eq!(
+            ag.accounts,
+            vec![AccountSlot {
+                email: "first@example.com".into(),
+                project: Some("proj-1".into()),
+            }]
+        );
+
+        let mut ai: AicodeConfig = toml::from_str(
+            r#"
+            [[accounts]]
+            email = " seat1@example.com "
+            project = " prod-proj "
+            region = "us.evil"
+            user_tier = " gcp-ge-plus-tier "
+            [[accounts]]
+            email = "SEAT1@example.com"
+            project = "Prod-Proj"
+            [[accounts]]
+            email = "seat2@example.com"
+            project = "dev-proj"
+            "#,
+        )
+        .unwrap();
+        validate_aicode(&mut ai);
+        assert_eq!(
+            ai.accounts,
+            vec![
+                AicodeAccountSlot {
+                    email: "seat1@example.com".into(),
+                    project: Some("prod-proj".into()),
+                    region: None,
+                    user_tier: Some("gcp-ge-plus-tier".into()),
+                },
+                AicodeAccountSlot {
+                    email: "seat2@example.com".into(),
+                    project: Some("dev-proj".into()),
+                    region: None,
+                    user_tier: None,
+                },
+            ]
+        );
     }
 
     #[test]

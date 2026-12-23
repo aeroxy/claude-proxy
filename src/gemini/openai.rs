@@ -70,78 +70,42 @@ pub async fn try_handle(
     Some(handle_chat_completions(body, client, state).await)
 }
 
-/// Pick the account for `provider`, refresh its token, and translate the
-/// OpenAI `body` into the provider envelope for `action`. Returns the
-/// serialized envelope + a fresh access token, or an OpenAI error response.
-async fn prepare(
-    req: &Value,
-    provider: &str,
-    bare_model: &str,
-    action: &str,
-    state: &Arc<GeminiState>,
-) -> Result<(Vec<u8>, String), Response<ProxyBody>> {
-    if provider == models::VERTEX {
-        let access_token = match creds::get_vertex_token().await {
-            Ok(t) => t,
-            Err(e) => {
-                warn!("openai: Vertex token fetch failed: {}", e);
-                return Err(error_response(
-                    StatusCode::BAD_GATEWAY,
-                    &format!("Auth refresh failed: {e}"),
-                    "api_error",
-                ));
-            }
-        };
-        let gemini_body = openai_to_gemini(req);
-        let gemini_bytes = serde_json::to_vec(&gemini_body).unwrap_or_default();
-        return Ok((gemini_bytes, access_token));
+fn account_error(provider: &str, err: creds::AccountError) -> Response<ProxyBody> {
+    match err {
+        creds::AccountError::NoCredential => error_response(
+            StatusCode::UNAUTHORIZED,
+            &format!(
+                "No credential for provider '{provider}'. Run `claude-proxy login {}`.",
+                login_name(provider)
+            ),
+            "authentication_error",
+        ),
+        creds::AccountError::Selection(msg) => {
+            error_response(StatusCode::UNAUTHORIZED, &msg, "authentication_error")
+        }
+        creds::AccountError::RefreshFailed(msg) | creds::AccountError::OnboardFailed(msg) => {
+            error_response(StatusCode::BAD_GATEWAY, &msg, "api_error")
+        }
     }
+}
 
-    let (account, access_token) =
-        match creds::resolve_account("openai", provider, &state.auth_dirs, state.choice(provider)).await {
-            Ok(v) => v,
-            Err(creds::AccountError::NoCredential) => {
-                return Err(error_response(
-                    StatusCode::UNAUTHORIZED,
-                    &format!(
-                        "No credential for provider '{provider}'. Run `claude-proxy login {}`.",
-                        login_name(provider)
-                    ),
-                    "authentication_error",
-                ))
-            }
-            Err(creds::AccountError::Selection(msg)) => {
-                return Err(error_response(
-                    StatusCode::UNAUTHORIZED,
-                    &msg,
-                    "authentication_error",
-                ))
-            }
-            Err(creds::AccountError::RefreshFailed(msg)) => {
-                return Err(error_response(StatusCode::BAD_GATEWAY, &msg, "api_error"))
-            }
-            Err(creds::AccountError::OnboardFailed(msg)) => {
-                return Err(error_response(StatusCode::BAD_GATEWAY, &msg, "api_error"))
-            }
-        };
-
+/// Prepare a `vertex` request (the `gemini-cli` and `antigravity` paths go
+/// through `super::send_provider_with_rotation` directly).
+async fn prepare_vertex(req: &Value) -> Result<(Vec<u8>, String), Response<ProxyBody>> {
+    let access_token = match creds::get_vertex_token().await {
+        Ok(t) => t,
+        Err(e) => {
+            warn!("openai: Vertex token fetch failed: {}", e);
+            return Err(error_response(
+                StatusCode::BAD_GATEWAY,
+                &format!("Auth refresh failed: {e}"),
+                "api_error",
+            ));
+        }
+    };
     let gemini_body = openai_to_gemini(req);
     let gemini_bytes = serde_json::to_vec(&gemini_body).unwrap_or_default();
-    let payload = if provider == models::ANTIGRAVITY {
-        translate::gemini_to_antigravity(&gemini_bytes, bare_model, &account.project_id, action)
-    } else {
-        translate::gemini_to_gemini_cli(&gemini_bytes, bare_model, &account.project_id, action)
-    };
-
-    info!(
-        "OpenAI chat -> provider={} model={} (account {})",
-        provider, bare_model, account.email
-    );
-
-    Ok((
-        serde_json::to_vec(&payload).unwrap_or_default(),
-        access_token,
-    ))
+    Ok((gemini_bytes, access_token))
 }
 
 async fn handle_chat_completions(
@@ -180,49 +144,88 @@ async fn handle_chat_completions(
         "generateContent"
     };
 
-    let (payload_bytes, access_token) =
-        match prepare(&req, provider_name, bare_model, action, state).await {
+    let (resp, slot_meta) = if matches!(provider_name, models::GEMINI_CLI | models::ANTIGRAVITY) {
+        let gemini_body = openai_to_gemini(&req);
+        let gemini_bytes = serde_json::to_vec(&gemini_body).unwrap_or_default();
+        let payload = if provider_name == models::ANTIGRAVITY {
+            translate::gemini_to_antigravity(&gemini_bytes, bare_model, "", action)
+        } else {
+            translate::gemini_to_gemini_cli(&gemini_bytes, bare_model, "", action)
+        };
+        match super::send_provider_with_rotation(
+            "openai",
+            client,
+            state,
+            provider_name,
+            bare_model,
+            payload,
+            action,
+            stream,
+        )
+        .await
+        {
+            Ok((r, _, meta)) => (r, Some(meta)),
+            Err(super::GeminiSendError::Account(e)) => {
+                return account_error(provider_name, e);
+            }
+            Err(super::GeminiSendError::Transport(e)) => {
+                warn!("openai: upstream request failed: {}", e);
+                return error_response(
+                    StatusCode::BAD_GATEWAY,
+                    &format!("Upstream error: {e}"),
+                    "api_error",
+                );
+            }
+        }
+    } else if provider_name == models::VERTEX {
+        let (payload_bytes, access_token) = match prepare_vertex(&req).await {
             Ok(v) => v,
             Err(resp) => return resp,
         };
 
-    let resp = match provider::send_request(
-        client,
-        provider_name,
-        bare_model,
-        &access_token,
-        payload_bytes,
-        action,
-        stream,
-    )
-    .await
-    {
-        Ok(r) => r,
-        Err(e) => {
-            warn!("openai: upstream request failed: {}", e);
-            return error_response(
-                StatusCode::BAD_GATEWAY,
-                &format!("Upstream error: {e}"),
-                "api_error",
-            );
+        match provider::send_request(
+            client,
+            models::VERTEX,
+            bare_model,
+            &access_token,
+            payload_bytes,
+            action,
+            stream,
+        )
+        .await
+        {
+            Ok(r) => (r, None),
+            Err(e) => {
+                warn!("openai: upstream request failed: {}", e);
+                return error_response(
+                    StatusCode::BAD_GATEWAY,
+                    &format!("Upstream error: {e}"),
+                    "api_error",
+                );
+            }
         }
+    } else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            &format!("Provider '{provider_name}' is not supported on /v1/chat/completions"),
+            "invalid_request_error",
+        );
     };
 
     let status = resp.status();
     if !status.is_success() {
         let raw = resp.bytes().await.unwrap_or_default();
-        warn!(
-            "openai: upstream {} for {}: {}",
-            status,
+        super::log_upstream_failure(
+            "openai",
+            provider_name,
             bare_model,
-            String::from_utf8_lossy(&raw)
+            status,
+            slot_meta.as_ref(),
+            &raw,
         );
         let code = StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-        return error_response(
-            code,
-            &format!("Upstream error: {}", String::from_utf8_lossy(&raw)),
-            upstream_error_type(code),
-        );
+        let msg = super::upstream_error_message(slot_meta.as_ref(), &raw);
+        return error_response(code, &msg, upstream_error_type(code));
     }
 
     if stream {

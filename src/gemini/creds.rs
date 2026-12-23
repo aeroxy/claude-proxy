@@ -15,6 +15,7 @@
 use lazy_static::lazy_static;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::{debug, info, warn};
 
@@ -591,6 +592,111 @@ fn select_account(
     }
 }
 
+/// Sticky ring cursor for ordered account/project rotation. Starts at 0,
+/// stays on the current slot across requests, and advances on HTTP 429 via
+/// `compare_exchange` so concurrent 429s on the same slot only move forward once.
+#[derive(Debug, Default)]
+pub struct SeatCursor(AtomicUsize);
+
+impl SeatCursor {
+    pub fn current(&self, len: usize) -> usize {
+        if len == 0 {
+            return 0;
+        }
+        self.0.load(Ordering::Acquire) % len
+    }
+
+    pub fn advance_from(&self, failed_idx: usize, len: usize) {
+        if len <= 1 {
+            return;
+        }
+        let next = (failed_idx + 1) % len;
+        let _ = self.0.compare_exchange(
+            failed_idx % len,
+            next,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+}
+
+/// Pick the credential for `provider` matching `email` (case-insensitive).
+/// When `project_override` is `Some(want)`, prefers a file whose stored
+/// `project_id` already equals `want` (otherwise takes the first match in
+/// `auth_dirs` order) and overrides `account.project_id` in memory only, never
+/// touching the credential file on disk.
+pub fn select_for_slot(
+    provider: &str,
+    accounts: Vec<Account>,
+    email: &str,
+    project_override: Option<&str>,
+) -> Result<Account, AccountError> {
+    let mut matches: Vec<Account> = accounts
+        .into_iter()
+        .filter(|a| a.provider == provider && a.email.eq_ignore_ascii_case(email))
+        .collect();
+    if matches.is_empty() {
+        let login = if provider == GEMINI_CLI {
+            "gemini"
+        } else {
+            provider
+        };
+        return Err(AccountError::Selection(format!(
+            "No {provider} credential for `{email}`. Run `claude-proxy login {login}` with that account."
+        )));
+    }
+    let mut account = if let Some(want) = project_override {
+        matches
+            .iter()
+            .position(|a| a.project_id == want)
+            .map(|idx| matches.swap_remove(idx))
+            .unwrap_or_else(|| matches.remove(0))
+    } else {
+        matches.remove(0)
+    };
+    if let Some(want) = project_override {
+        account.project_id = want.to_string();
+    }
+    Ok(account)
+}
+
+/// Resolve one configured `(email, project)` slot from an already-discovered
+/// account snapshot, refreshing its token and optionally lazy-onboarding only
+/// when `onboard_if_empty` is true and `account.project_id` is empty.
+pub async fn resolve_account_from_snapshot(
+    caller: &str,
+    provider: &str,
+    accounts: Vec<Account>,
+    email: &str,
+    project_override: Option<&str>,
+    onboard_if_empty: bool,
+) -> Result<(Account, String), AccountError> {
+    let mut account = select_for_slot(provider, accounts, email, project_override)?;
+    let access_token = ensure_fresh(&account).await.map_err(|e| {
+        warn!(
+            "{caller}: token refresh failed for {}: {}",
+            account.email, e
+        );
+        AccountError::RefreshFailed(format!("Auth refresh failed: {e}"))
+    })?;
+    if onboard_if_empty && account.project_id.is_empty() {
+        info!(
+            "Project ID not set for provider '{}' (account {}). Attempting lazy onboarding...",
+            provider, account.email
+        );
+        if let Err(e) = lazy_onboard(&mut account, &access_token).await {
+            warn!(
+                "{caller}: lazy onboarding failed for {}: {}",
+                account.email, e
+            );
+            return Err(AccountError::OnboardFailed(format!(
+                "Lazy onboarding failed: {e}"
+            )));
+        }
+    }
+    Ok((account, access_token))
+}
+
 /// Pick the account for `provider`, refresh its token, and lazily onboard a
 /// missing Code Assist project id. Shared by the Gemini, Anthropic, and
 /// OpenAI request handlers — each surface has its own error envelope, so this
@@ -817,5 +923,40 @@ mod tests {
     fn first_still_takes_the_first_of_several() {
         let accounts = vec![acct(GEMINI_CLI, "one@example.com"), acct(GEMINI_CLI, "two@example.com")];
         assert_eq!(select_account(GEMINI_CLI, accounts, Choice::First).unwrap().email, "one@example.com");
+    }
+
+    #[test]
+    fn slot_selection_prefers_matching_project_and_overrides_in_memory() {
+        let mut a = acct(GEMINI_CLI, "One@Example.com");
+        a.project_id = "proj-a".into();
+        a.file_path = PathBuf::from("gemini-one-a.json");
+        let mut b = acct(GEMINI_CLI, "one@example.com");
+        b.project_id = "proj-b".into();
+        b.file_path = PathBuf::from("gemini-one-b.json");
+
+        let hit = select_for_slot(GEMINI_CLI, vec![a.clone(), b.clone()], "one@example.com", Some("proj-b")).unwrap();
+        assert_eq!(hit.file_path, PathBuf::from("gemini-one-b.json"));
+        assert_eq!(hit.project_id, "proj-b");
+
+        let overridden = select_for_slot(GEMINI_CLI, vec![a], "one@example.com", Some("proj-dev")).unwrap();
+        assert_eq!(overridden.project_id, "proj-dev");
+        assert_eq!(overridden.file_path, PathBuf::from("gemini-one-a.json"));
+
+        let err = select_for_slot(GEMINI_CLI, vec![b], "nobody@example.com", None).unwrap_err();
+        assert!(matches!(&err, AccountError::Selection(m) if m.contains("login gemini")), "{err:?}");
+    }
+
+    #[test]
+    fn seat_cursor_advances_once_per_failed_slot_and_wraps() {
+        let cursor = SeatCursor::default();
+        assert_eq!(cursor.current(3), 0);
+        cursor.advance_from(0, 3);
+        // Second concurrent 429 on slot 0 must not skip slot 1.
+        cursor.advance_from(0, 3);
+        assert_eq!(cursor.current(3), 1);
+        cursor.advance_from(1, 3);
+        assert_eq!(cursor.current(3), 2);
+        cursor.advance_from(2, 3);
+        assert_eq!(cursor.current(3), 0);
     }
 }
