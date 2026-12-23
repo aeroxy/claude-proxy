@@ -724,7 +724,10 @@ pub(crate) fn log_upstream_failure(
 async fn buffer_response_for_retry(resp: reqwest::Response) -> (Bytes, reqwest::Response) {
     let status = resp.status();
     let headers = resp.headers().clone();
-    let raw = resp.bytes().await.unwrap_or_default();
+    let raw = resp.bytes().await.unwrap_or_else(|e| {
+        warn!("rotation: could not read the body of a {status} response: {e}");
+        Bytes::new()
+    });
     let mut rebuilt = Response::new(raw.clone());
     *rebuilt.status_mut() = status;
     *rebuilt.headers_mut() = headers;
