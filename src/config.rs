@@ -452,6 +452,15 @@ pub fn default_config_path() -> Option<PathBuf> {
 }
 
 pub fn load_config(path_override: Option<PathBuf>) -> ProxyConfig {
+    // `eprintln!`, not `error!`: `restart` loads config with no tracing up.
+    try_load_config(path_override).unwrap_or_else(|e| {
+        eprintln!("claude-proxy: {e}");
+        std::process::exit(1);
+    })
+}
+
+/// [`load_config`] for a caller that has to outlive a config that won't load.
+pub fn try_load_config(path_override: Option<PathBuf>) -> Result<ProxyConfig, String> {
     // An explicit `--config` has to exist; the two default locations are optional.
     let required = path_override.is_some();
     let candidates: Vec<PathBuf> = match path_override {
@@ -465,20 +474,14 @@ pub fn load_config(path_override: Option<PathBuf>) -> ProxyConfig {
     for path in candidates {
         match read_config_file(&path, required) {
             Ok(None) => continue,
-            Err(e) => {
-                eprintln!("claude-proxy: {e}");
-                std::process::exit(1);
-            }
+            Err(e) => return Err(e),
             Ok(Some(mut config)) => {
                 config.ca_cert_path = config.ca_cert_path.map(expand_tilde);
                 config.ca_key_path = config.ca_key_path.map(expand_tilde);
 
                 match (&config.ca_cert_path, &config.ca_key_path) {
                     (Some(_), None) | (None, Some(_)) => {
-                        eprintln!(
-                            "claude-proxy: ca_cert_path and ca_key_path must be set together"
-                        );
-                        std::process::exit(1);
+                        return Err("ca_cert_path and ca_key_path must be set together".into());
                     }
                     _ => {}
                 }
@@ -496,17 +499,13 @@ pub fn load_config(path_override: Option<PathBuf>) -> ProxyConfig {
                 if let Some(claude) = &mut config.claude_oauth {
                     validate_claude_oauth(claude);
                 }
-                let pools = config
+                config
                     .aicode
                     .as_mut()
                     .map_or(Ok(()), validate_aicode)
                     .and_then(|()| validate_antigravity(&mut config.antigravity))
-                    .and_then(|()| validate_gemini_cli(&mut config.gemini_cli));
-                if let Err(e) = pools {
-                    // `eprintln!`, not `error!`: `restart` loads config with no tracing up.
-                    eprintln!("claude-proxy: {}: {e}", path.display());
-                    std::process::exit(1);
-                }
+                    .and_then(|()| validate_gemini_cli(&mut config.gemini_cli))
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
                 // Collected first: `validate_cline` takes `&mut config.cline`,
                 // which rules out borrowing `config.openai` alongside it.
                 let openai_names: Vec<String> =
@@ -520,12 +519,12 @@ pub fn load_config(path_override: Option<PathBuf>) -> ProxyConfig {
                     .map(|dirs| dirs.into_iter().map(expand_tilde).collect());
                 config.settings.models_file = config.settings.models_file.map(expand_tilde);
 
-                return config;
+                return Ok(config);
             }
         }
     }
 
-    ProxyConfig::default()
+    Ok(ProxyConfig::default())
 }
 
 /// Read and parse one config candidate. `Ok(None)` means it isn't there, so the
@@ -1335,6 +1334,13 @@ mod tests {
         assert!(read_config_file(&missing, true)
             .unwrap_err()
             .contains("missing.toml"));
+
+        // The whole load reports the same way, without ending the process.
+        let emptied = dir.join("emptied.toml");
+        fs::write(&emptied, "[[gemini_cli.accounts]]\nemail = \" \"\n").unwrap();
+        assert!(try_load_config(Some(emptied))
+            .unwrap_err()
+            .contains("emptied.toml"));
 
         fs::remove_dir_all(&dir).ok();
     }

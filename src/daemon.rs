@@ -6,7 +6,7 @@ use anyhow::{anyhow, Context};
 use daemonize::Daemonize;
 use nix::sys::signal::{kill, Signal};
 use nix::unistd::Pid;
-use tracing::info;
+use tracing::{info, warn};
 use tracing_subscriber::fmt::format::FmtSpan;
 
 use crate::{certs, config, proxy};
@@ -85,8 +85,11 @@ pub fn start(config_path: Option<PathBuf>, port: Option<u16>) -> anyhow::Result<
         "Starting Claude Local Proxy (daemon, pid={})",
         std::process::id()
     );
-    // Loaded again only to put its warnings in the log too.
-    config::load_config(config_path);
+    // Loaded again only to put its warnings in the log too. What runs is the copy
+    // from before the fork, so a file that no longer loads isn't fatal.
+    if let Err(e) = config::try_load_config(config_path) {
+        warn!("Config no longer loads, running on the copy read at start: {e}");
+    }
 
     let result = (|| -> anyhow::Result<()> {
         let rt = tokio::runtime::Runtime::new()?;
