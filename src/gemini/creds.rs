@@ -592,28 +592,30 @@ fn select_account(
     }
 }
 
-/// Sticky ring cursor for ordered account/project rotation. Starts at 0,
-/// stays on the current slot across requests, and advances on HTTP 429 via
-/// `compare_exchange` so concurrent 429s on the same slot only move forward once.
+/// Sticky ring cursor for ordered account/project rotation. It counts advances
+/// rather than holding a slot, so each attempt has a ticket (`ticket % len` is
+/// its slot): concurrent failures on one slot advance once, and a failure that
+/// arrives after the ring has come back round to that slot is ignored.
 #[derive(Debug, Default)]
 pub struct SeatCursor(AtomicUsize);
 
 impl SeatCursor {
+    pub fn ticket(&self) -> usize {
+        self.0.load(Ordering::Acquire)
+    }
+
     pub fn current(&self, len: usize) -> usize {
         if len == 0 {
             return 0;
         }
-        self.0.load(Ordering::Acquire) % len
+        self.ticket() % len
     }
 
-    pub fn advance_from(&self, failed_idx: usize, len: usize) {
-        if len <= 1 {
-            return;
-        }
-        let next = (failed_idx + 1) % len;
+    /// Move past `ticket`, unless the cursor has already left it.
+    pub fn advance_from(&self, ticket: usize) {
         let _ = self.0.compare_exchange(
-            failed_idx % len,
-            next,
+            ticket,
+            ticket.wrapping_add(1),
             Ordering::AcqRel,
             Ordering::Acquire,
         );
@@ -950,13 +952,16 @@ mod tests {
     fn seat_cursor_advances_once_per_failed_slot_and_wraps() {
         let cursor = SeatCursor::default();
         assert_eq!(cursor.current(3), 0);
-        cursor.advance_from(0, 3);
+        cursor.advance_from(0);
         // Second concurrent 429 on slot 0 must not skip slot 1.
-        cursor.advance_from(0, 3);
+        cursor.advance_from(0);
         assert_eq!(cursor.current(3), 1);
-        cursor.advance_from(1, 3);
+        cursor.advance_from(1);
         assert_eq!(cursor.current(3), 2);
-        cursor.advance_from(2, 3);
+        cursor.advance_from(2);
+        assert_eq!(cursor.current(3), 0);
+        // Back on slot 0, a late failure from the first time round changes nothing.
+        cursor.advance_from(0);
         assert_eq!(cursor.current(3), 0);
     }
 }

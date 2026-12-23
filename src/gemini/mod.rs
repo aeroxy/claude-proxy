@@ -857,12 +857,13 @@ where
         .unwrap_or_default();
     let len = slots.len();
     let cursor = state.cursor_for(provider);
-    let start = cursor.current(len);
+    let start = cursor.ticket();
     let mut last_rotatable: Option<(reqwest::Response, creds::Account, SlotMeta)> = None;
     let mut last_err: Option<GeminiSendError> = None;
 
     for attempt in 0..len {
-        let idx = (start + attempt) % len;
+        let ticket = start.wrapping_add(attempt);
+        let idx = ticket % len;
         let slot = &slots[idx];
         let (account, access_token) = match creds::resolve_account_from_snapshot(
             caller,
@@ -892,7 +893,7 @@ where
                     &account_error_message(&e),
                 );
                 if len > 1 {
-                    cursor.advance_from(idx, len);
+                    cursor.advance_from(ticket);
                     last_err = Some(GeminiSendError::Account(e));
                     continue;
                 }
@@ -924,7 +925,7 @@ where
 
         let status = resp.status();
         if len > 1 && should_rotate_status(status) {
-            cursor.advance_from(idx, len);
+            cursor.advance_from(ticket);
             if attempt + 1 < len {
                 let (raw, rebuilt) = buffer_response_for_retry(resp).await;
                 log_upstream_failure(caller, provider, model, status, Some(&meta), &raw);
@@ -959,17 +960,14 @@ pub(crate) async fn send_aicode_with_rotation(
 ) -> Result<(reqwest::Response, aicode::Target, SlotMeta), AicodeSendError> {
     let seats = aicode::seat_configs(cfg);
     let len = seats.len();
-    let start = if len > 1 {
-        state.aicode_cursor.current(len)
-    } else {
-        0
-    };
+    let start = state.aicode_cursor.ticket();
     let mut force_skip_sig = false;
     let mut last_rotatable: Option<(reqwest::Response, aicode::Target, SlotMeta)> = None;
     let mut last_err: Option<AicodeSendError> = None;
 
     for attempt in 0..len {
-        let idx = (start + attempt) % len;
+        let ticket = start.wrapping_add(attempt);
+        let idx = ticket % len;
         let seat_cfg = &seats[idx];
         let (target, access_token) = match aicode::resolve(client, seat_cfg, &state.auth_dirs).await
         {
@@ -995,7 +993,7 @@ pub(crate) async fn send_aicode_with_rotation(
                     &e.to_string(),
                 );
                 if len > 1 {
-                    state.aicode_cursor.advance_from(idx, len);
+                    state.aicode_cursor.advance_from(ticket);
                     last_err = Some(AicodeSendError::Aicode(e));
                     continue;
                 }
@@ -1045,7 +1043,7 @@ pub(crate) async fn send_aicode_with_rotation(
 
         let status = resp.status();
         if len > 1 && should_rotate_status(status) {
-            state.aicode_cursor.advance_from(idx, len);
+            state.aicode_cursor.advance_from(ticket);
             if attempt + 1 < len {
                 let (raw, rebuilt) = buffer_response_for_retry(resp).await;
                 log_upstream_failure(
@@ -1083,16 +1081,13 @@ pub(crate) async fn send_aicode_count_tokens_with_rotation(
 ) -> Result<(reqwest::Response, creds::Account, SlotMeta), AicodeSendError> {
     let seats = aicode::seat_configs(cfg);
     let len = seats.len();
-    let start = if len > 1 {
-        state.aicode_cursor.current(len)
-    } else {
-        0
-    };
+    let start = state.aicode_cursor.ticket();
     let mut last_rotatable: Option<(reqwest::Response, creds::Account, SlotMeta)> = None;
     let mut last_err: Option<AicodeSendError> = None;
 
     for attempt in 0..len {
-        let idx = (start + attempt) % len;
+        let ticket = start.wrapping_add(attempt);
+        let idx = ticket % len;
         let seat_cfg = &seats[idx];
         let seat_project = seat_cfg.project.as_deref().unwrap_or("<auto>").to_string();
         let account = match aicode::resolve_account(seat_cfg, &state.auth_dirs).await {
@@ -1118,7 +1113,7 @@ pub(crate) async fn send_aicode_count_tokens_with_rotation(
                     &e.to_string(),
                 );
                 if len > 1 {
-                    state.aicode_cursor.advance_from(idx, len);
+                    state.aicode_cursor.advance_from(ticket);
                     last_err = Some(AicodeSendError::Aicode(e));
                     continue;
                 }
@@ -1145,7 +1140,7 @@ pub(crate) async fn send_aicode_count_tokens_with_rotation(
                     &err.to_string(),
                 );
                 if len > 1 {
-                    state.aicode_cursor.advance_from(idx, len);
+                    state.aicode_cursor.advance_from(ticket);
                     last_err = Some(AicodeSendError::Aicode(err));
                     continue;
                 }
@@ -1168,7 +1163,7 @@ pub(crate) async fn send_aicode_count_tokens_with_rotation(
         };
         let status = resp.status();
         if len > 1 && should_rotate_status(status) {
-            state.aicode_cursor.advance_from(idx, len);
+            state.aicode_cursor.advance_from(ticket);
             if attempt + 1 < len {
                 let (raw, rebuilt) = buffer_response_for_retry(resp).await;
                 log_upstream_failure(
@@ -2025,7 +2020,7 @@ mod tests {
             GeminiCliConfig::default(),
         );
         // Set `gemini_cli_cursor` differently to prove cursors are independent.
-        state.gemini_cli_cursor.advance_from(0, 2);
+        state.gemini_cli_cursor.advance_from(0);
 
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, Option<String>)>::new()));
         let s = seen.clone();
@@ -2144,7 +2139,7 @@ mod tests {
         assert_eq!(acc.project_id, "ag-override");
         assert_eq!(tok, "ag-tok-1");
 
-        with_slots.antigravity_cursor.advance_from(0, 3);
+        with_slots.antigravity_cursor.advance_from(0);
         let (acc, tok) = resolve_provider_for_models(&with_slots, models::ANTIGRAVITY)
             .await
             .ok()
