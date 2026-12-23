@@ -503,7 +503,7 @@ pub fn load_config(path_override: Option<PathBuf>) -> ProxyConfig {
                     .and_then(|()| validate_antigravity(&mut config.antigravity))
                     .and_then(|()| validate_gemini_cli(&mut config.gemini_cli));
                 if let Err(e) = pools {
-                    // `eprintln!`, not `warn!`: `start` loads config before tracing is up.
+                    // `eprintln!`, not `error!`: `restart` loads config with no tracing up.
                     eprintln!("claude-proxy: {}: {e}", path.display());
                     std::process::exit(1);
                 }

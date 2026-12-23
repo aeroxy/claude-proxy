@@ -31,11 +31,21 @@ pub fn start(config_path: Option<PathBuf>, port: Option<u16>) -> anyhow::Result<
     fs::create_dir_all(&log_dir)?;
     fs::create_dir_all(&pid_dir)?;
 
+    // Up before the config is loaded, so its warnings aren't dropped. Writes to
+    // stdout: the terminal until the fork, the log file after it.
+    tracing_subscriber::fmt()
+        .with_span_events(FmtSpan::NONE)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,claude_proxy=debug")),
+        )
+        .init();
+
     // Load config up front (before the fork) so the config `port` can feed the
     // bind, then reuse the same config in the child. Loading here also resolves a
     // relative `--config`/`./config.toml` against the current cwd, which is the
     // same cwd `Daemonize` keeps below.
-    let cfg = config::load_config(config_path);
+    let cfg = config::load_config(config_path.clone());
     let (listener, port) = proxy::bind_listener(config::resolve_port(port, &cfg))?;
 
     let epoch = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
@@ -71,18 +81,12 @@ pub fn start(config_path: Option<PathBuf>, port: Option<u16>) -> anyhow::Result<
 
     // ---- We are now in the child. ----
 
-    tracing_subscriber::fmt()
-        .with_span_events(FmtSpan::NONE)
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,claude_proxy=debug")),
-        )
-        .init();
-
     info!(
         "Starting Claude Local Proxy (daemon, pid={})",
         std::process::id()
     );
+    // Loaded again only to put its warnings in the log too.
+    config::load_config(config_path);
 
     let result = (|| -> anyhow::Result<()> {
         let rt = tokio::runtime::Runtime::new()?;
