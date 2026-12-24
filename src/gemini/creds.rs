@@ -15,7 +15,7 @@
 use lazy_static::lazy_static;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::{debug, info, warn};
 
@@ -592,16 +592,30 @@ fn select_account(
     }
 }
 
+#[derive(Debug, Default)]
+struct CursorState {
+    ticket: usize,
+    count: usize,
+}
+
 /// Sticky ring cursor for ordered account/project rotation. It counts advances
 /// rather than holding a slot, so each attempt has a ticket (`ticket % len` is
 /// its slot): concurrent failures on one slot advance once, and a failure that
 /// arrives after the ring has come back round to that slot is ignored.
+///
+/// When `max_requests_per_slot > 0`, [`Self::record_request`] counts handled
+/// requests on the active ticket and advances once it hits the limit. Any
+/// advance resets the count atomically under the same mutex.
 #[derive(Debug, Default)]
-pub struct SeatCursor(AtomicUsize);
+pub struct SeatCursor(Mutex<CursorState>);
 
 impl SeatCursor {
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, CursorState> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn ticket(&self) -> usize {
-        self.0.load(Ordering::Acquire)
+        self.lock_state().ticket
     }
 
     pub fn current(&self, len: usize) -> usize {
@@ -611,14 +625,34 @@ impl SeatCursor {
         self.ticket() % len
     }
 
-    /// Move past `ticket`, unless the cursor has already left it.
+    /// Move past `ticket` and reset the per-slot request count, unless the
+    /// cursor has already left `ticket`.
     pub fn advance_from(&self, ticket: usize) {
-        let _ = self.0.compare_exchange(
-            ticket,
-            ticket.wrapping_add(1),
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
+        let mut state = self.lock_state();
+        if state.ticket == ticket {
+            state.ticket = state.ticket.wrapping_add(1);
+            state.count = 0;
+        }
+    }
+
+    /// Record one handled request on `ticket`. When `max_requests_per_slot > 0`
+    /// and the active ticket reaches that limit, advances to the next ticket,
+    /// resets the count to `0`, and returns `true`.
+    pub fn record_request(&self, ticket: usize, max_requests_per_slot: usize) -> bool {
+        if max_requests_per_slot == 0 {
+            return false;
+        }
+        let mut state = self.lock_state();
+        if state.ticket != ticket {
+            return false;
+        }
+        state.count = state.count.saturating_add(1);
+        if state.count >= max_requests_per_slot {
+            state.ticket = state.ticket.wrapping_add(1);
+            state.count = 0;
+            return true;
+        }
+        false
     }
 }
 
@@ -963,5 +997,38 @@ mod tests {
         // Back on slot 0, a late failure from the first time round changes nothing.
         cursor.advance_from(0);
         assert_eq!(cursor.current(3), 0);
+    }
+
+    #[test]
+    fn seat_cursor_rotates_after_max_requests_and_resets_on_advance() {
+        let cursor = SeatCursor::default();
+        // 0 disables cap-based rotation.
+        assert!(!cursor.record_request(0, 0));
+        assert_eq!(cursor.ticket(), 0);
+
+        // Rotate after 2 handled requests on ticket 0.
+        assert!(!cursor.record_request(0, 2));
+        assert_eq!(cursor.ticket(), 0);
+        // Late request from an old ticket cannot bump ticket 1 once rotated.
+        assert!(cursor.record_request(0, 2));
+        assert_eq!(cursor.ticket(), 1);
+        assert!(!cursor.record_request(0, 2));
+        assert_eq!(cursor.ticket(), 1);
+
+        // Failure advance resets the in-progress count for the next ticket.
+        assert!(!cursor.record_request(1, 2));
+        cursor.advance_from(1);
+        assert_eq!(cursor.ticket(), 2);
+        assert!(!cursor.record_request(2, 2));
+        assert_eq!(cursor.ticket(), 2);
+        assert!(cursor.record_request(2, 2));
+        assert_eq!(cursor.ticket(), 3);
+        // Late request from ticket 2 after ticket 3 is active is ignored.
+        assert!(!cursor.record_request(2, 2));
+        assert_eq!(cursor.ticket(), 3);
+
+        // Cap of 1 rotates after every single handled request.
+        assert!(cursor.record_request(3, 1));
+        assert_eq!(cursor.ticket(), 4);
     }
 }

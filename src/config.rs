@@ -84,11 +84,16 @@ pub struct ProxyConfig {
 
 /// `[gemini_cli]` - ordered `(email, project)` sequence for `gemini-cli/*`.
 /// Starts at slot 0, advances to the next slot on HTTP 429/401/403 (wrapping
-/// around), and stays there until the next failure.
+/// around), and stays there until the next failure — or until
+/// `max_requests_per_slot` generation requests have been sent on that slot.
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct GeminiCliConfig {
     #[serde(default)]
     pub accounts: Vec<AccountSlot>,
+    /// Rotate to the next slot after this many completed non-rotatable
+    /// generation requests on the active slot. Omitted or `0` disables it.
+    #[serde(default)]
+    pub max_requests_per_slot: usize,
 }
 
 /// One slot in `[[gemini_cli.accounts]]` or `[[antigravity.accounts]]`.
@@ -111,6 +116,10 @@ pub struct AntigravityConfig {
     pub account_email: Option<String>,
     #[serde(default)]
     pub accounts: Vec<AccountSlot>,
+    /// Rotate to the next slot after this many completed non-rotatable
+    /// generation requests on the active slot. Omitted or `0` disables it.
+    #[serde(default)]
+    pub max_requests_per_slot: usize,
 }
 
 /// `[aicode]` — every field is an override for something the proxy can
@@ -144,6 +153,11 @@ pub struct AicodeConfig {
     /// of the flat fields above; those apply only when the list is empty.
     #[serde(default)]
     pub accounts: Vec<AicodeAccountSlot>,
+    /// Rotate to the next seat after this many completed non-rotatable
+    /// generation requests on the active seat (excludes borrowed `countTokens`
+    /// and model listings). Omitted or `0` disables it.
+    #[serde(default)]
+    pub max_requests_per_slot: usize,
 }
 
 /// One seat in `[[aicode.accounts]]`.
@@ -1272,6 +1286,17 @@ mod tests {
                 },
             ]
         );
+        assert_eq!(cli.max_requests_per_slot, 0);
+        assert_eq!(ag.max_requests_per_slot, 0);
+        assert_eq!(ai.max_requests_per_slot, 0);
+
+        let cli_set: GeminiCliConfig = toml::from_str("max_requests_per_slot = 100").unwrap();
+        let ag_set: AntigravityConfig = toml::from_str("max_requests_per_slot = 0").unwrap();
+        let ai_set: AicodeConfig = toml::from_str("max_requests_per_slot = 25").unwrap();
+        assert_eq!(cli_set.max_requests_per_slot, 100);
+        assert_eq!(ag_set.max_requests_per_slot, 0);
+        assert_eq!(ai_set.max_requests_per_slot, 25);
+        assert!(toml::from_str::<GeminiCliConfig>("max_requests_per_slot = -1").is_err());
     }
 
     #[test]

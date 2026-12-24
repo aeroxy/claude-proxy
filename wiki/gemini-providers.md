@@ -233,9 +233,12 @@ With one credential on disk it is not needed. With several and no `account_email
 
 ### Sticky rotation for `gemini-cli`, `antigravity`, and `aicode`
 
-Configure ordered `(email, project)` sequences under `[[gemini_cli.accounts]]`, `[[antigravity.accounts]]`, or `[[aicode.accounts]]`. Each provider keeps its own in-memory sticky ring cursor (`creds::SeatCursor`, `AtomicUsize` with `compare_exchange`): requests start at slot `0`, stay on the active slot across requests, and advance to `(idx + 1) % len` on HTTP `429`, `401`, or `403` (or a slot credential, refresh, or licence failure when `len > 1`). Concurrent failures on the same slot advance once instead of double-skipping, and one that arrives after the ring has come back round to that slot is ignored. A single request tries each slot at most once, and any response other than `429`/`401`/`403` ends the walk and is returned. When every slot has been tried without one, the last `429`/`401`/`403` response is returned, even if later slots failed before sending; with no such response, the last pre-send error is. A transport failure (no HTTP response) isn't charged to a slot: it returns at once as a `502`, with no rotation, no `slot-failure` line and no slot context. Every failing slot emits a `WARN` line containing `slot-failure provider=<p> slot=X/Y account=<email> project=<proj>` (with `stage=auth|licence|onboard|disabled` before send, or `status=<code> model=<m>` on upstream failure); `/v1/messages` and `/v1/chat/completions` include `(slot=X/Y account=... project=...)` in upstream error messages, while `/v1beta` keeps Google's raw error JSON untouched.
+Configure ordered `(email, project)` sequences under `[[gemini_cli.accounts]]`, `[[antigravity.accounts]]`, or `[[aicode.accounts]]`. Each provider keeps its own in-memory sticky ring cursor (`creds::SeatCursor`, `Mutex` pairing the monotonic ticket and per-slot request count): requests start at slot `0`, stay on the active slot across requests, and advance to `(idx + 1) % len` on HTTP `429`, `401`, or `403` (or a slot credential, refresh, or licence failure when `len > 1`). You can also set `max_requests_per_slot` under `[gemini_cli]`, `[antigravity]`, or `[aicode]` to rotate after that many completed non-rotatable generation requests on the active slot (omitted or `0` disables it; `GET /v1beta/models` and `countTokens` are excluded, transport failures are not charged, any advance resets the count atomically, counts are in-memory only, and `len <= 1` is a no-op). Concurrent failures on the same slot advance once instead of double-skipping, and one that arrives after the ring has come back round to that slot is ignored. A single request tries each slot at most once, and any response other than `429`/`401`/`403` ends the walk and is returned. When every slot has been tried without one, the last `429`/`401`/`403` response is returned, even if later slots failed before sending; with no such response, the last pre-send error is. A transport failure (no HTTP response) isn't charged to a slot: it returns at once as a `502`, with no rotation, no `slot-failure` line and no slot context. Every failing slot emits a `WARN` line containing `slot-failure provider=<p> slot=X/Y account=<email> project=<proj>` (with `stage=auth|licence|onboard|disabled` before send, or `status=<code> model=<m>` on upstream failure); `/v1/messages` and `/v1/chat/completions` include `(slot=X/Y account=... project=...)` in upstream error messages, while `/v1beta` keeps Google's raw error JSON untouched.
 
 ```toml
+[gemini_cli]
+# optional: max_requests_per_slot = 100
+
 [[gemini_cli.accounts]]
 email = "first@example.com"
 project = "my-gcp-project-a"
@@ -246,6 +249,9 @@ project = "my-gcp-project-b" # overrides project_id in memory only; disk file un
 
 [[gemini_cli.accounts]]
 email = "second@example.com" # project omitted -> uses stored project_id
+
+[antigravity]
+# optional: max_requests_per_slot = 100
 
 [[antigravity.accounts]]
 email = "ag-first@example.com"
