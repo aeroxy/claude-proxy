@@ -111,6 +111,14 @@ impl GeminiState {
             &self.gemini_cli_cursor
         }
     }
+
+    fn max_requests_for(&self, provider: &str) -> usize {
+        if provider == models::ANTIGRAVITY {
+            self.antigravity.max_requests_per_slot
+        } else {
+            self.gemini_cli.max_requests_per_slot
+        }
+    }
 }
 
 /// True if `path` looks like a Gemini API route we serve. Accepts both the
@@ -939,6 +947,18 @@ where
             return Ok((resp, account, meta));
         }
 
+        let max_requests = state.max_requests_for(provider);
+        if len > 1
+            && max_requests > 0
+            && action != "countTokens"
+            && cursor.record_request(ticket, max_requests)
+        {
+            info!(
+                "{caller}: rotating {provider} after {max_requests} requests on {}",
+                meta.display_fields()
+            );
+        }
+
         return Ok((resp, account, meta));
     }
 
@@ -1062,6 +1082,20 @@ pub(crate) async fn send_aicode_with_rotation(
                 continue;
             }
             return Ok((resp, target, meta));
+        }
+
+        if len > 1
+            && cfg.max_requests_per_slot > 0
+            && action != "countTokens"
+            && state
+                .aicode_cursor
+                .record_request(ticket, cfg.max_requests_per_slot)
+        {
+            info!(
+                "{caller}: rotating aicode after {} requests on {}",
+                cfg.max_requests_per_slot,
+                meta.display_fields()
+            );
         }
 
         return Ok((resp, target, meta));
@@ -1428,7 +1462,7 @@ mod tests {
             None,
             AntigravityConfig {
                 account_email: Some("me@example.com".to_string()),
-                accounts: Vec::new(),
+                ..Default::default()
             },
             GeminiCliConfig::default(),
         );
@@ -1499,7 +1533,10 @@ mod tests {
             HashMap::new(),
             None,
             AntigravityConfig::default(),
-            GeminiCliConfig { accounts },
+            GeminiCliConfig {
+                accounts,
+                max_requests_per_slot: 0,
+            },
         )
     }
 
@@ -2019,6 +2056,7 @@ mod tests {
                         project: None,
                     },
                 ],
+                max_requests_per_slot: 0,
             },
             GeminiCliConfig::default(),
         );
@@ -2131,6 +2169,7 @@ mod tests {
                     AccountSlot { email: "missing@example.com".into(), project: None },
                     AccountSlot { email: "two@example.com".into(), project: None },
                 ],
+                max_requests_per_slot: 0,
             },
             GeminiCliConfig::default(),
         );
@@ -2160,7 +2199,7 @@ mod tests {
             None,
             AntigravityConfig {
                 account_email: Some("one@example.com".into()),
-                accounts: Vec::new(),
+                ..Default::default()
             },
             GeminiCliConfig::default(),
         );
@@ -2185,6 +2224,134 @@ mod tests {
             .err()
             .unwrap();
         assert!(matches!(err, creds::AccountError::Selection(_)));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn max_requests_per_slot_rotates_generation_and_skips_count_tokens() {
+        let dir = std::env::temp_dir().join(format!("gemini-max-req-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        fresh_gemini_cred(&dir, "gemini-one.json", "one@example.com", "p1", "tok-1");
+        fresh_gemini_cred(&dir, "gemini-two.json", "two@example.com", "p2", "tok-2");
+        let state = GeminiState::new(
+            vec![dir.clone()],
+            None,
+            HashMap::new(),
+            None,
+            AntigravityConfig::default(),
+            GeminiCliConfig {
+                accounts: vec![
+                    AccountSlot { email: "one@example.com".into(), project: None },
+                    AccountSlot { email: "two@example.com".into(), project: None },
+                ],
+                max_requests_per_slot: 2,
+            },
+        );
+        let payload = serde_json::json!({ "project": "", "model": "m", "request": {} });
+
+        // First generation request stays on slot 0.
+        let (_, _, meta) = send_provider_with_sender(
+            "test",
+            &state,
+            models::GEMINI_CLI,
+            "m",
+            payload.clone(),
+            "generateContent",
+            |_, _| async { Ok(http_resp(200, "{}")) },
+        )
+        .await
+        .ok()
+        .unwrap();
+        assert_eq!(meta.slot, 0);
+        assert_eq!(state.gemini_cli_cursor.ticket(), 0);
+
+        // countTokens must not count toward max_requests_per_slot.
+        let (_, _, meta) = send_provider_with_sender(
+            "test",
+            &state,
+            models::GEMINI_CLI,
+            "m",
+            payload.clone(),
+            "countTokens",
+            |_, _| async { Ok(http_resp(200, "{}")) },
+        )
+        .await
+        .ok()
+        .unwrap();
+        assert_eq!(meta.slot, 0);
+        assert_eq!(state.gemini_cli_cursor.ticket(), 0);
+
+        // Second generation request completes on slot 0 and advances cursor to slot 1.
+        let (_, _, meta) = send_provider_with_sender(
+            "test",
+            &state,
+            models::GEMINI_CLI,
+            "m",
+            payload.clone(),
+            "generateContent",
+            |_, _| async { Ok(http_resp(200, "{}")) },
+        )
+        .await
+        .ok()
+        .unwrap();
+        assert_eq!(meta.slot, 0);
+        assert_eq!(state.gemini_cli_cursor.current(2), 1);
+
+        // Next request lands on slot 1 and advances count to 1/2.
+        let (_, _, meta) = send_provider_with_sender(
+            "test",
+            &state,
+            models::GEMINI_CLI,
+            "m",
+            payload.clone(),
+            "generateContent",
+            |_, _| async { Ok(http_resp(200, "{}")) },
+        )
+        .await
+        .ok()
+        .unwrap();
+        assert_eq!(meta.slot, 1);
+        assert_eq!(state.gemini_cli_cursor.current(2), 1);
+
+        // A 429 on slot 1 advances to slot 0 and resets the count (so slot 0 gets 2 fresh requests).
+        let (_, _, meta) = send_provider_with_sender(
+            "test",
+            &state,
+            models::GEMINI_CLI,
+            "m",
+            payload.clone(),
+            "generateContent",
+            |tok, _| {
+                let out = if tok == "tok-2" {
+                    http_resp(429, "quota")
+                } else {
+                    http_resp(200, "{}")
+                };
+                async move { Ok(out) }
+            },
+        )
+        .await
+        .ok()
+        .unwrap();
+        assert_eq!(meta.slot, 0);
+        assert_eq!(state.gemini_cli_cursor.current(2), 0);
+
+        // One more request stays on slot 0 (count 2/2 triggers the rotation afterward).
+        let (_, _, meta) = send_provider_with_sender(
+            "test",
+            &state,
+            models::GEMINI_CLI,
+            "m",
+            payload,
+            "generateContent",
+            |_, _| async { Ok(http_resp(200, "{}")) },
+        )
+        .await
+        .ok()
+        .unwrap();
+        assert_eq!(meta.slot, 0);
+        assert_eq!(state.gemini_cli_cursor.current(2), 1);
 
         std::fs::remove_dir_all(&dir).ok();
     }

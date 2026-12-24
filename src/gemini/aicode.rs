@@ -481,6 +481,7 @@ pub fn seat_configs(cfg: &AicodeConfig) -> Vec<AicodeConfig> {
             user_tier: slot.user_tier.clone(),
             models: None,
             accounts: Vec::new(),
+            max_requests_per_slot: 0,
         })
         .collect()
 }
@@ -769,6 +770,7 @@ async fn listing_source(
             user_tier: m.user_tier.clone(),
             models: None,
             accounts: Vec::new(),
+            max_requests_per_slot: 0,
         };
         // Discovery and the catalogue send with this one credential, so one
         // refresh serves both: a token discovery refreshed and then dropped
