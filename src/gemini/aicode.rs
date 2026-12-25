@@ -66,6 +66,11 @@ pub const USER_AGENT: &str =
 /// `:fetchConfig`'s `gzip-request-min-bytes = 1024`.
 pub(crate) const GZIP_MIN_BYTES: usize = 1024;
 
+/// Bound on the best-effort `:fetchConfig` GET. The upstream client has no
+/// timeout of its own, and the request being served waits on this one.
+const FETCH_CONFIG_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(if cfg!(test) { 1 } else { 5 });
+
 /// Per-experience metadata extracted from `:fetchConfig`.
 #[derive(Debug, Clone, Default)]
 pub struct ExperienceMeta {
@@ -111,7 +116,6 @@ lazy_static! {
     /// rejected GET on every request; `401` and transient failures are not cached.
     static ref CONFIG_CACHE: tokio::sync::Mutex<HashMap<ConfigCacheKey, ExperienceConfigMap>> =
         tokio::sync::Mutex::new(HashMap::new());
-    static ref CONFIG_DISCOVERY: tokio::sync::Mutex<()> = tokio::sync::Mutex::new(());
 }
 
 /// Counter for `X-Aicode-Request-Id`'s `<trajectory>-<n>`. **Process-wide, not
@@ -746,6 +750,10 @@ fn parse_fetch_config(raw: &serde_json::Value) -> ExperienceConfigMap {
 /// Permanent refusals (`403`/`404`) cache an empty map so subsequent requests
 /// skip the doomed GET; `401` (which may simply be a stale token) and transient
 /// failures are not cached.
+///
+/// No discovery lock, unlike `:fetchLicenses`: a failure is not cached, so
+/// queued requests would each wait out their own timeout in turn. Concurrent
+/// cold requests may each fetch once.
 pub async fn fetch_experience_meta(
     client: &reqwest::Client,
     target: &Target,
@@ -777,13 +785,9 @@ async fn fetch_experience_meta_at(
         return map.get(experience).cloned();
     }
 
-    let _guard = CONFIG_DISCOVERY.lock().await;
-    if let Some(map) = CONFIG_CACHE.lock().await.get(&key) {
-        return map.get(experience).cloned();
-    }
-
     let resp = match client
         .get(url)
+        .timeout(FETCH_CONFIG_TIMEOUT)
         .bearer_auth(access_token)
         .header("User-Agent", USER_AGENT)
         .header("x-goog-user-project", &target.project)
@@ -1595,6 +1599,32 @@ mod tests {
             }
         });
         (format!("http://{addr}/fetchConfig"), hits)
+    }
+
+    /// A `:fetchConfig` that never answers must not hold up the request it
+    /// decorates, nor make concurrent requests take turns waiting.
+    #[tokio::test]
+    async fn fetch_experience_meta_gives_up_on_a_hung_server_without_queueing() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/fetchConfig", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                held.push(sock);
+            }
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let t = Target {
+            email: "cfg-hung@example.com".into(),
+            ..target()
+        };
+        let fetch = || fetch_experience_meta_at(&client, &url, &t, "tok", "gemini-helium-medium");
+
+        let started = std::time::Instant::now();
+        let (a, b) = tokio::join!(fetch(), fetch());
+        assert!(a.is_none() && b.is_none());
+        let took = started.elapsed();
+        assert!(took < FETCH_CONFIG_TIMEOUT * 2, "queued: {took:?}");
     }
 
     #[tokio::test]
