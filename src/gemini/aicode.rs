@@ -71,6 +71,12 @@ pub(crate) const GZIP_MIN_BYTES: usize = 1024;
 const FETCH_CONFIG_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(if cfg!(test) { 1 } else { 5 });
 
+/// Bound on one seat's whole listing attempt. Token refresh and
+/// `:fetchLicenses` have no timeout of their own, and a hung one would keep the
+/// listing from the next seat and from `models_file`.
+const SEAT_LISTING_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(if cfg!(test) { 2 } else { 15 });
+
 /// Per-experience metadata extracted from `:fetchConfig`.
 #[derive(Debug, Clone, Default)]
 pub struct ExperienceMeta {
@@ -901,7 +907,10 @@ pub async fn fetch_models_json(
     let mut listing = Err(anyhow::anyhow!("no aicode seat"));
     for attempt in 0..len {
         let idx = (start + attempt) % len;
-        listing = seat_listing(client, &seats[idx], auth_dirs).await;
+        let one = seat_listing(client, &seats[idx], auth_dirs);
+        listing = tokio::time::timeout(SEAT_LISTING_TIMEOUT, one)
+            .await
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("no answer within {SEAT_LISTING_TIMEOUT:?}")));
         let Err(e) = &listing else { break };
         // A single seat's error is the caller's to log.
         if len > 1 {
@@ -1086,6 +1095,46 @@ mod tests {
         assert_eq!(req.headers()["user-agent"], USER_AGENT);
         assert_eq!(req.headers()["x-goog-user-project"], "example-ge-prod");
         assert_eq!(req.timeout(), Some(&FETCH_CONFIG_TIMEOUT));
+    }
+
+    #[tokio::test]
+    async fn a_listing_gives_up_on_a_hung_seat_and_tries_the_next() {
+        // Seat 0 has a fresh token and no licence in config, so it asks `:fetchLicenses`, through a proxy that never answers.
+        let dir = expired_seat_credential("listing-hung");
+        std::fs::write(
+            dir.join("gemini-hung.json"),
+            r#"{"type":"gemini","email":"hung@example.com","token":{"access_token":"fresh","expiry":"2099-01-01T00:00:00Z"}}"#,
+        )
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                held.push(sock);
+            }
+        });
+        let client = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all(proxy).unwrap())
+            .build()
+            .unwrap();
+        let slot = |email: &str, licence: bool| crate::config::AicodeAccountSlot {
+            email: email.to_string(),
+            project: licence.then(|| "example-ge-prod".to_string()),
+            region: licence.then(|| "us".to_string()),
+            user_tier: licence.then(|| "gcp-ge-plus-tier".to_string()),
+        };
+        let cfg = AicodeConfig {
+            accounts: vec![slot("hung@example.com", false), slot("seat@example.com", true)],
+            ..Default::default()
+        };
+        let cursor = creds::SeatCursor::default();
+        let listing = fetch_models_json(&client, &cfg, std::slice::from_ref(&dir), &cursor);
+        let done = tokio::time::timeout(SEAT_LISTING_TIMEOUT * 5, listing).await;
+        std::fs::remove_dir_all(&dir).ok();
+        // Seat 1's error: the hung seat was left behind.
+        let err = done.expect("the listing gave up on the hung seat").unwrap_err().to_string();
+        assert!(err.contains("Auth refresh failed"), "{err}");
     }
 
     /// The two hosts are different deployments, not aliases — the global host

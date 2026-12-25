@@ -369,7 +369,7 @@ never reaches the wire and no licence is spent.
 
 ### The listing is the seat's `:fetchConfig` catalogue
 
-`GET /v1beta/models` fetches the experience list live, with the call antigravity CLI 1.6.4 makes: `GET :fetchConfig?entitlement.userTier=<tier>` on the licence's regional `businessaicode` host, with `x-goog-user-project` set to the licence project and the `auth_method=gcp` User-Agent. It sends with the credential and licence of the seat generation is on, and tries the other seats if that one fails, so a setup that can generate can list. The `[aicode.models]` table, which pointed the listing elsewhere up to 1.12.0, is ignored.
+`GET /v1beta/models` fetches the experience list live, with the call antigravity CLI 1.6.4 makes: `GET :fetchConfig?entitlement.userTier=<tier>` on the licence's regional `businessaicode` host, with `x-goog-user-project` set to the licence project and the `auth_method=gcp` User-Agent. It sends with the credential and licence of the seat generation is on, and tries the other seats if that one fails, so a setup that can generate can list. Each seat gets 15 seconds, token refresh and licence lookup included. The `[aicode.models]` table, which pointed the listing elsewhere up to 1.12.0, is ignored.
 
 Every entry of `availableExperiences` is listed, in Google's order: `name` is the model id, `model.displayName` / `inputTokenLimit` / `outputTokenLimit` carry over, and the description is `Backend model: <model.modelId>`. The CLI's agent picker (`agySurfaceConfig.agentExperiences`) shows one fewer: it leaves out the flash-lite the CLI uses for web search and commit messages, which generates like the rest.
 
