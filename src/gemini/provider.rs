@@ -166,7 +166,8 @@ fn build_request(
         .header("Authorization", format!("Bearer {access_token}"))
         .header("Content-Type", "application/json");
 
-    // Antigravity CLI 1.6.4 omits `Accept` and gzips request bodies >= 1024 bytes.
+    // Antigravity CLI 1.6.4 sends no `Accept` and gzips request bodies >= 1024
+    // bytes. We set no `Accept` either; reqwest still adds its default `*/*`.
     // Keep `gemini-cli` and `vertex` unchanged.
     let (payload, gzipped) = if provider == ANTIGRAVITY {
         super::aicode::maybe_gzip(payload)

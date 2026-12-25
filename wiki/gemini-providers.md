@@ -167,7 +167,7 @@ google-api-nodejs-client/9.15.1` (the `<model>` segment is per-request; model-le
 calls like the listing/login fall back to `gemini-2.5-pro`, gemini-cli's default) plus
 `X-Goog-Api-Client: gl-node/25.8.2`. antigravity sends a fixed literal
 `User-Agent: antigravity/cli/1.6.4 (aidev_client; os_type=darwin; arch=arm64; cl=1051926885; auth_method=consumer; datacollection_opt_in=false; telemetry_force_disabled=true)`
-(plus `Content-Encoding: gzip` on bodies >= 1024 bytes and no `Accept` header;
+(plus `Content-Encoding: gzip` on bodies >= 1024 bytes and only reqwest's default `Accept: */*`;
 `:loadCodeAssist` / `:onboardUser` omit `auth_method=consumer` and send
 `X-Aicode-Account-Track: consumer`). These are plain constants/one small builder — there is no
 version config knob (version and format change together, so a hand-assembled string
@@ -343,7 +343,7 @@ on 2026-12-20 both `v1beta` and `v1alpha` answered a made-up token with
 don't exist there). It stays listed so continuation works once Google adds it,
 and until then a client that sends a token gets that 400 instead of a silent
 drop. Tool schemas are renamed
-`parametersJsonSchema` → `parameters`, cleaned (`minLength`/`maxLength`/`pattern`/`minItems`/`maxItems` kept for Gemini experiences), and given uppercase protobuf `type` names (`OBJECT`, `STRING`, ...; `responseJsonSchema` stays lowercase). `systemInstruction` defaults `role` to `"user"`. Request bodies >= 1024 bytes are sent with `Content-Encoding: gzip`, and `Accept` is omitted (`Accept-Encoding: gzip` stays off because reqwest response gzip isn't enabled).
+`parametersJsonSchema` → `parameters`, cleaned (`minLength`/`maxLength`/`pattern`/`minItems`/`maxItems` kept for Gemini experiences), and given uppercase protobuf `type` names (`OBJECT`, `STRING`, ...; `responseJsonSchema` stays lowercase). `systemInstruction` defaults `role` to `"user"`. Request bodies >= 1024 bytes are sent with `Content-Encoding: gzip`, and no `Accept` is set, so only reqwest's default `*/*` goes out (`Accept-Encoding: gzip` stays off because reqwest response gzip isn't enabled).
 
 `X-Aicode-Trajectory-Id` and `X-Aicode-Conversation-Id` are deterministic UUIDs derived from the first user message (SHA-256, namespaced separately), so a multi-turn conversation groups as one session; `X-Aicode-Request-Id` is `<trajectory>-<n>` and `X-Aicode-Prompt-Id` is a fresh 32-char lowercase hex UUID per request. `labels` defaults `cascade_id`, `root_cascade_id`, `last_step_index` (count of `model` turns), `trajectory_source` (`"cortex_trajectory_source_cli"`), `used_claude`/`used_claude_conservative`/`used_non_gemini_model` (`"false"`), and `model_enum` (lowercased `surfaceConfig.clientModelEnumName` from a best-effort cached `GET :fetchConfig?entitlement.userTier=<tier>`; `403`/`404` cache an empty map, while `401` and transient errors are retried; the GET gives up after 5 s and takes no discovery lock, so one that hangs delays each request by that much and no more). `thinkingLevel` is uppercased and clamped against `:fetchConfig`'s `supportedThinkingLevels` when available (and `/v1/messages` allows `xhigh`/`max` -> `xhigh` on `helium`/`neon`/`hydrogen` and `minimal` on `helium`/`flash-lite`/`3.6`-`3.8-flash`).
 

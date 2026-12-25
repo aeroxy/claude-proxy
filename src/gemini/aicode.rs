@@ -889,8 +889,9 @@ fn build_request(
 /// `X-Aicode-Prompt-Id` is a fresh 32-char lowercase hex id per request. The
 /// request id's counter is global, not per-trajectory; see [`REQUEST_SEQ`].
 /// Bodies >= [`GZIP_MIN_BYTES`] are gzip-compressed (`Content-Encoding: gzip`).
-/// `Accept` is omitted to match CLI 1.6.4 (`Accept-Encoding: gzip` stays off
-/// because our reqwest client does not enable gzip response decoding).
+/// We set no `Accept`, as CLI 1.6.4 sends none, though reqwest still adds its
+/// default `*/*`, which means the same. `Accept-Encoding: gzip` stays off
+/// because our reqwest client does not enable gzip response decoding.
 pub async fn send_request(
     client: &reqwest::Client,
     target: &Target,
