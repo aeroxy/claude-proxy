@@ -111,6 +111,7 @@ pub async fn login_gemini(
         requested_project.as_deref(),
         CODE_ASSIST,
         CODE_ASSIST,
+        None,
         true,
     )
     .await?;
@@ -183,11 +184,12 @@ pub async fn login_antigravity(no_browser: bool) -> anyhow::Result<()> {
     let project_id = fetch_project_id(
         &client,
         &token.access_token,
-        crate::gemini::ANTIGRAVITY_USER_AGENT,
+        crate::gemini::ANTIGRAVITY_DISCOVERY_USER_AGENT,
         metadata,
         None,
         CODE_ASSIST_DAILY,
         CODE_ASSIST_DAILY,
+        Some("consumer"),
         true,
     )
     .await?;
@@ -523,6 +525,7 @@ pub(crate) async fn fetch_project_id(
     requested_project: Option<&str>,
     load_base: &str,
     onboard_base: &str,
+    account_track: Option<&str>,
     interactive: bool,
 ) -> anyhow::Result<String> {
     let mut load_body = json!({ "metadata": metadata });
@@ -536,6 +539,7 @@ pub(crate) async fn fetch_project_id(
         &load_body,
         access_token,
         user_agent,
+        account_track,
     )
     .await?;
 
@@ -635,6 +639,7 @@ pub(crate) async fn fetch_project_id(
             &onboard_body,
             access_token,
             user_agent,
+            account_track,
         )
         .await?
         .unwrap_or_default();
@@ -658,6 +663,7 @@ pub(crate) async fn fetch_project_id(
         &finalize_body,
         access_token,
         user_agent,
+        account_track,
     )
     .await
     {
@@ -686,13 +692,18 @@ async fn code_assist(
     body: &Value,
     access_token: &str,
     user_agent: &str,
+    account_track: Option<&str>,
 ) -> anyhow::Result<Value> {
     let url = format!("{base}/{CODE_ASSIST_VERSION}:{method}");
-    let resp = client
+    let mut req = client
         .post(&url)
         .bearer_auth(access_token)
         .header("Content-Type", "application/json")
-        .header("User-Agent", user_agent)
+        .header("User-Agent", user_agent);
+    if let Some(track) = account_track {
+        req = req.header("X-Aicode-Account-Track", track);
+    }
+    let resp = req
         .json(body)
         .send()
         .await
@@ -714,10 +725,20 @@ async fn onboard_poll(
     body: &Value,
     access_token: &str,
     user_agent: &str,
+    account_track: Option<&str>,
 ) -> anyhow::Result<Option<String>> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(ONBOARD_TIMEOUT_SECS);
     loop {
-        let resp = code_assist(client, base, "onboardUser", body, access_token, user_agent).await?;
+        let resp = code_assist(
+            client,
+            base,
+            "onboardUser",
+            body,
+            access_token,
+            user_agent,
+            account_track,
+        )
+        .await?;
         if resp.get("done").and_then(|d| d.as_bool()).unwrap_or(false) {
             let project = resp.get("response").and_then(extract_project);
             return Ok(project);

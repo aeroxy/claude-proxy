@@ -166,8 +166,10 @@ gemini-cli sends `User-Agent: GeminiCLI-tui/0.47.0/<model> (<os>; <arch>; termin
 google-api-nodejs-client/9.15.1` (the `<model>` segment is per-request; model-less
 calls like the listing/login fall back to `gemini-2.5-pro`, gemini-cli's default) plus
 `X-Goog-Api-Client: gl-node/25.8.2`. antigravity sends a fixed literal
-`User-Agent: antigravity/cli/1.0.15 (aidev_client; os_type=darwin; arch=arm64;
-auth_method=consumer)`. These are plain constants/one small builder — there is no
+`User-Agent: antigravity/cli/1.6.4 (aidev_client; os_type=darwin; arch=arm64; cl=1051926885; auth_method=consumer; datacollection_opt_in=false; telemetry_force_disabled=true)`
+(plus `Content-Encoding: gzip` on bodies >= 1024 bytes and no `Accept` header;
+`:loadCodeAssist` / `:onboardUser` omit `auth_method=consumer` and send
+`X-Aicode-Account-Track: consumer`). These are plain constants/one small builder — there is no
 version config knob (version and format change together, so a hand-assembled string
 would only drift).
 
@@ -286,7 +288,7 @@ for one, a Gemini Enterprise licence for the other. There is no separate
 | body | `{project, model, request:{…}}` envelope | **flat, field-allowlisted** native Gemini |
 | model selector | `model` | `aicode.experience` — there is no `model` field |
 | licence | consumer OAuth quota | Gemini Enterprise seat; `entitlement.userTier` mandatory |
-| UA | `antigravity/cli/1.0.15 (… auth_method=consumer)` | `antigravity/cli/1.1.12 (… auth_method=gcp)` |
+| UA | `antigravity/cli/1.6.4 (… cl=1051926885; auth_method=consumer; datacollection_opt_in=false; telemetry_force_disabled=true)` | `antigravity/cli/1.6.4 (… cl=1051926885; auth_method=gcp; datacollection_opt_in=false; telemetry_force_disabled=true)` |
 
 ### Three identities, only one of them a credential
 
@@ -320,7 +322,7 @@ call is billed to that client's own project and comes back
 403 `SERVICE_DISABLED` (verified). `fetch_licences` therefore retries with
 candidate projects in order — config `project`, then the credential's own
 `project_id` — each being a billing handle *for that one metadata GET*, never
-the licence. Generate calls always send the header, set to the licence project.
+the licence, sending the `auth_method`-less UA and `X-Aicode-Account-Track: business`. Generate and `:fetchConfig` calls always send the header, set to the licence project.
 
 ### Body allowlist
 
@@ -341,11 +343,9 @@ on 2026-12-20 both `v1beta` and `v1alpha` answered a made-up token with
 don't exist there). It stays listed so continuation works once Google adds it,
 and until then a client that sends a token gets that 400 instead of a silent
 drop. Tool schemas are renamed
-`parametersJsonSchema` → `parameters` and cleaned, same as antigravity.
+`parametersJsonSchema` → `parameters`, cleaned (`minLength`/`maxLength`/`pattern`/`minItems`/`maxItems` kept for Gemini experiences), and given uppercase protobuf `type` names (`OBJECT`, `STRING`, ...; `responseJsonSchema` stays lowercase). `systemInstruction` defaults `role` to `"user"`. Request bodies >= 1024 bytes are sent with `Content-Encoding: gzip`, and `Accept` is omitted (`Accept-Encoding: gzip` stays off because reqwest response gzip isn't enabled).
 
-`X-Aicode-Trajectory-Id` comes from `stable_session_id` (a hash of the first
-user message), so a multi-turn conversation groups as one trajectory instead of
-N unrelated ones; `X-Aicode-Request-Id` is `<trajectory>-<n>`.
+`X-Aicode-Trajectory-Id` and `X-Aicode-Conversation-Id` are deterministic UUIDs derived from the first user message (SHA-256, namespaced separately), so a multi-turn conversation groups as one session; `X-Aicode-Request-Id` is `<trajectory>-<n>` and `X-Aicode-Prompt-Id` is a fresh 32-char lowercase hex UUID per request. `labels` defaults `cascade_id`, `root_cascade_id`, `last_step_index` (count of `model` turns), `trajectory_source` (`"cortex_trajectory_source_cli"`), `used_claude`/`used_claude_conservative`/`used_non_gemini_model` (`"false"`), and `model_enum` (lowercased `surfaceConfig.clientModelEnumName` from a best-effort cached `GET :fetchConfig?entitlement.userTier=<tier>`; `401`/`403`/`404` cache an empty map). `thinkingLevel` is uppercased and clamped against `:fetchConfig`'s `supportedThinkingLevels` when available (and `/v1/messages` allows `xhigh`/`max` -> `xhigh` on `helium`/`neon`/`hydrogen` and `minimal` on `helium`/`flash-lite`/`3.6`-`3.8-flash`).
 
 ### Thinking eats `max_tokens`
 

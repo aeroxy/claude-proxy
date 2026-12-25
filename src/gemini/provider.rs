@@ -22,9 +22,16 @@ const GEMINI_CLI_API_CLIENT: &str = "gl-node/25.8.2";
 /// Antigravity's client `User-Agent` — a full literal string (no assembly), since it has
 /// no per-request variation. gemini-cli's UA embeds the per-request model, so it stays a
 /// function ([`gemini_cli_user_agent`]); antigravity does not, so it's a plain constant.
-/// Must match the real client exactly.
+/// Matches antigravity CLI 1.6.4 (`cl=1051926885`).
 pub(crate) const ANTIGRAVITY_USER_AGENT: &str =
-    "antigravity/cli/1.0.15 (aidev_client; os_type=darwin; arch=arm64; auth_method=consumer)";
+    "antigravity/cli/1.6.4 (aidev_client; os_type=darwin; arch=arm64; cl=1051926885; auth_method=consumer; datacollection_opt_in=false; telemetry_force_disabled=true)";
+
+/// Antigravity's `auth_method`-less `User-Agent` used on track-scoped discovery
+/// calls (`:loadCodeAssist` with `X-Aicode-Account-Track: consumer`, and
+/// `:fetchLicenses` with `X-Aicode-Account-Track: business` or workforce auth).
+/// Observed identically in both 1.6.4 captures (`[28082]`, `[28259]`, `[28260]`).
+pub(crate) const ANTIGRAVITY_DISCOVERY_USER_AGENT: &str =
+    "antigravity/cli/1.6.4 (aidev_client; os_type=darwin; arch=arm64; cl=1051926885; datacollection_opt_in=false; telemetry_force_disabled=true)";
 
 /// `{base}/v1internal:{action}` (+ `?alt=sse` when streaming).
 /// Antigravity uses the daily endpoint; gemini-cli uses the standard endpoint.
@@ -158,8 +165,14 @@ pub async fn send_request(
     let mut req = client
         .post(&url)
         .header("Authorization", format!("Bearer {access_token}"))
-        .header("Content-Type", "application/json")
-        .header(
+        .header("Content-Type", "application/json");
+
+    // Antigravity CLI 1.6.4 omits `Accept` and gzips request bodies >= 1024 bytes.
+    // Keep `gemini-cli` and `vertex` unchanged.
+    let (payload, gzipped) = if provider == ANTIGRAVITY {
+        super::aicode::maybe_gzip(payload)
+    } else {
+        req = req.header(
             "Accept",
             if stream {
                 "text/event-stream"
@@ -167,6 +180,11 @@ pub async fn send_request(
                 "application/json"
             },
         );
+        (payload, false)
+    };
+    if gzipped {
+        req = req.header("Content-Encoding", "gzip");
+    }
 
     req = match provider {
         GEMINI_CLI => req

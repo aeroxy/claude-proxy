@@ -11,9 +11,20 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tracing::debug;
 
 const SKIP_SIG: &str = "skip_thought_signature_validator";
+
+/// Deterministic per-conversation UUIDs sent on `businessaicode` requests:
+/// `X-Aicode-Trajectory-Id` (and `<trajectory>-<seq>` for `X-Aicode-Request-Id`),
+/// plus `X-Aicode-Conversation-Id` (also echoed in `labels.cascade_id` and
+/// `labels.root_cascade_id`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AicodeIds {
+    pub trajectory_id: String,
+    pub conversation_id: String,
+}
 
 /// The only top-level fields sent to `businessaicode`. This is an allowlist
 /// and not a filter-of-known-bad because the API rejects unknown names
@@ -73,12 +84,20 @@ fn strip_for_count_tokens(env: &mut Value) {
 /// `project`, `model` and `safetySettings` fall out by construction rather than
 /// by being individually remembered.
 ///
-/// Returns the payload plus a trajectory id: the API groups a conversation by
-/// `X-Aicode-Trajectory-Id`, and deriving it from the first user message means
-/// a multi-turn session reads as one trajectory instead of N unrelated ones.
-pub fn gemini_to_aicode(body: &[u8], experience: &str, user_tier: &str) -> (Value, String) {
+/// Returns the payload plus deterministic conversation/trajectory UUIDs: the
+/// API groups a conversation by `X-Aicode-Trajectory-Id` and
+/// `X-Aicode-Conversation-Id` (`labels.cascade_id` / `root_cascade_id`), and
+/// deriving them from the first user message means a multi-turn session reads
+/// as one conversation instead of N unrelated ones.
+pub fn gemini_to_aicode(
+    body: &[u8],
+    experience: &str,
+    user_tier: &str,
+    model_enum: Option<&str>,
+    supported_thinking_levels: Option<&[String]>,
+) -> (Value, AicodeIds) {
     let mut env = build_envelope(body);
-    let trajectory = format!("traj{}", stable_session_id(&env));
+    let ids = stable_aicode_ids(&env);
 
     // Same tool-schema shape as the antigravity upstream: captured requests
     // carry `functionDeclarations[].parameters`, never `parametersJsonSchema`.
@@ -101,9 +120,82 @@ pub fn gemini_to_aicode(body: &[u8], experience: &str, user_tier: &str) -> (Valu
     }
 
     let mut out = Value::Object(out);
+
+    if let Some(si) = out.get_mut("systemInstruction").and_then(Value::as_object_mut) {
+        si.entry("role".to_string()).or_insert_with(|| json!("user"));
+    }
+
+    let last_step_index = out
+        .get("contents")
+        .and_then(Value::as_array)
+        .map(|cs| {
+            cs.iter()
+                .filter(|c| c.get("role").and_then(Value::as_str) == Some("model"))
+                .count()
+        })
+        .unwrap_or(0);
+
+    if out.get("labels").is_none() {
+        out["labels"] = json!({});
+    }
+    if let Some(labels) = out.get_mut("labels").and_then(Value::as_object_mut) {
+        labels
+            .entry("cascade_id".to_string())
+            .or_insert_with(|| json!(ids.conversation_id));
+        labels
+            .entry("last_step_index".to_string())
+            .or_insert_with(|| json!(last_step_index.to_string()));
+        if let Some(e) = model_enum.filter(|s| !s.is_empty()) {
+            labels
+                .entry("model_enum".to_string())
+                .or_insert_with(|| json!(e.to_ascii_lowercase()));
+        }
+        labels
+            .entry("root_cascade_id".to_string())
+            .or_insert_with(|| json!(ids.conversation_id));
+        labels
+            .entry("trajectory_source".to_string())
+            .or_insert_with(|| json!("cortex_trajectory_source_cli"));
+        labels
+            .entry("used_claude".to_string())
+            .or_insert_with(|| json!("false"));
+        labels
+            .entry("used_claude_conservative".to_string())
+            .or_insert_with(|| json!("false"));
+        labels
+            .entry("used_non_gemini_model".to_string())
+            .or_insert_with(|| json!("false"));
+    }
+
+    normalize_aicode_thinking_level(&mut out, supported_thinking_levels);
+
     out["aicode"] = json!({ "experience": experience });
     out["entitlement"] = json!({ "userTier": user_tier });
-    (out, trajectory)
+    (out, ids)
+}
+
+/// Uppercase `generationConfig.thinkingConfig.thinkingLevel` to match
+/// `businessaicode` captures (`"MEDIUM"`) and clamp against `:fetchConfig`'s
+/// `supportedThinkingLevels` when known.
+fn normalize_aicode_thinking_level(out: &mut Value, supported: Option<&[String]>) {
+    let Some(level_val) = out.pointer_mut("/generationConfig/thinkingConfig/thinkingLevel") else {
+        return;
+    };
+    let Some(raw) = level_val.as_str() else {
+        return;
+    };
+    let mut level = raw.trim().to_ascii_uppercase();
+    if let Some(levels) = supported.filter(|l| !l.is_empty()) {
+        if !levels.iter().any(|l| l == &level) {
+            level = match level.as_str() {
+                "XHIGH" | "MAX" if levels.iter().any(|l| l == "HIGH") => "HIGH".to_string(),
+                "MINIMAL" if levels.iter().any(|l| l == "LOW") => "LOW".to_string(),
+                _ if levels.iter().any(|l| l == "HIGH") => "HIGH".to_string(),
+                _ => levels[levels.len() - 1].clone(),
+            };
+        }
+    }
+    *level_val = json!(level);
 }
 
 /// Build the antigravity payload (same base envelope + antigravity extras).
@@ -199,7 +291,13 @@ fn sanitize_antigravity_schemas(env: &mut Value, use_antigravity: bool) {
                             .remove("parametersJsonSchema")
                             .or_else(|| fdo.remove("parameters"));
                         if let Some(schema) = schema {
-                            fdo.insert("parameters".into(), clean(schema));
+                            let mut cleaned = clean(schema);
+                            // Protobuf `Schema` positions use uppercase types
+                            // (`OBJECT`, `STRING`, ...), matching CLI 1.6.4.
+                            if !use_antigravity {
+                                super::schema_clean::uppercase_types(&mut cleaned);
+                            }
+                            fdo.insert("parameters".into(), cleaned);
                         }
                     }
                 }
@@ -213,7 +311,13 @@ fn sanitize_antigravity_schemas(env: &mut Value, use_antigravity: bool) {
     {
         for key in ["responseJsonSchema", "responseSchema"] {
             if let Some(schema) = gc.remove(key) {
-                gc.insert(key.into(), clean(schema));
+                let mut cleaned = clean(schema);
+                // Only `responseSchema` is protobuf `Schema`;
+                // `responseJsonSchema` expects lowercase JSON-Schema types.
+                if !use_antigravity && key == "responseSchema" {
+                    super::schema_clean::uppercase_types(&mut cleaned);
+                }
+                gc.insert(key.into(), cleaned);
             }
         }
     }
@@ -502,6 +606,53 @@ fn backfill_response_name(mut resp: Value, fallback: &str) -> Value {
     resp
 }
 
+fn first_user_text(env: &Value) -> Option<&str> {
+    let contents = env["request"].get("contents").and_then(|c| c.as_array())?;
+    for content in contents {
+        if content.get("role").and_then(|r| r.as_str()) == Some("user") {
+            if let Some(text) = content
+                .get("parts")
+                .and_then(|p| p.as_array())
+                .and_then(|a| a.first())
+                .and_then(|p| p.get("text"))
+                .and_then(|t| t.as_str())
+            {
+                if !text.is_empty() {
+                    return Some(text);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Deterministic RFC-4122 v4-shaped UUID derived from `(namespace, seed)`.
+fn stable_uuid(seed: &str, namespace: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(namespace.as_bytes());
+    h.update([0u8]);
+    h.update(seed.as_bytes());
+    let digest = h.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    uuid::Uuid::from_bytes(bytes).to_string()
+}
+
+fn stable_aicode_ids(env: &Value) -> AicodeIds {
+    if let Some(text) = first_user_text(env) {
+        return AicodeIds {
+            trajectory_id: stable_uuid(text, "aicode-trajectory"),
+            conversation_id: stable_uuid(text, "aicode-conversation"),
+        };
+    }
+    AicodeIds {
+        trajectory_id: uuid::Uuid::new_v4().to_string(),
+        conversation_id: uuid::Uuid::new_v4().to_string(),
+    }
+}
+
 /// A conversation id derived from the first user message, so every turn of one
 /// conversation hashes alike. `DefaultHasher::new()` is fixed-key (the
 /// randomization lives in `RandomState`, not here), so this is stable across
@@ -509,25 +660,11 @@ fn backfill_response_name(mut resp: Value, fallback: &str) -> Value {
 /// guaranteed stable across Rust versions, which is fine: grouping only has to
 /// hold for the life of a conversation.
 fn stable_session_id(env: &Value) -> String {
-    if let Some(contents) = env["request"].get("contents").and_then(|c| c.as_array()) {
-        for content in contents {
-            if content.get("role").and_then(|r| r.as_str()) == Some("user") {
-                if let Some(text) = content
-                    .get("parts")
-                    .and_then(|p| p.as_array())
-                    .and_then(|a| a.first())
-                    .and_then(|p| p.get("text"))
-                    .and_then(|t| t.as_str())
-                {
-                    if !text.is_empty() {
-                        let mut h = DefaultHasher::new();
-                        text.hash(&mut h);
-                        let n = (h.finish() & 0x7FFF_FFFF_FFFF_FFFF) as i64;
-                        return format!("-{}", n);
-                    }
-                }
-            }
-        }
+    if let Some(text) = first_user_text(env) {
+        let mut h = DefaultHasher::new();
+        text.hash(&mut h);
+        let n = (h.finish() & 0x7FFF_FFFF_FFFF_FFFF) as i64;
+        return format!("-{}", n);
     }
     let n = (rand::random::<u64>() & 0x7FFF_FFFF_FFFF_FFFF) as i64;
     format!("-{}", n)
@@ -581,7 +718,13 @@ mod aicode_tests {
     /// unknown name.
     #[test]
     fn payload_is_flat_and_allowlisted() {
-        let (out, _) = gemini_to_aicode(&body(), "gemini-3.7-flash-high", "gcp-ge-plus-tier");
+        let (out, ids) = gemini_to_aicode(
+            &body(),
+            "gemini-3.7-flash-high",
+            "gcp-ge-plus-tier",
+            Some("MODEL_PLACEHOLDER_M298"),
+            None,
+        );
         let obj = out.as_object().unwrap();
         let mut keys: Vec<&str> = obj.keys().map(|k| k.as_str()).collect();
         keys.sort_unstable();
@@ -601,6 +744,18 @@ mod aicode_tests {
         assert!(out.get("request").is_none(), "must not stay an envelope");
         assert_eq!(out["aicode"]["experience"], "gemini-3.7-flash-high");
         assert_eq!(out["entitlement"]["userTier"], "gcp-ge-plus-tier");
+        assert_eq!(out["systemInstruction"]["role"], "user");
+        assert_eq!(out["labels"]["cascade_id"], ids.conversation_id);
+        assert_eq!(out["labels"]["root_cascade_id"], ids.conversation_id);
+        assert_eq!(out["labels"]["last_step_index"], "1", "client label wins");
+        assert_eq!(out["labels"]["model_enum"], "model_placeholder_m298");
+        assert_eq!(
+            out["labels"]["trajectory_source"],
+            "cortex_trajectory_source_cli"
+        );
+        assert_eq!(out["labels"]["used_claude"], "false");
+        assert_eq!(out["labels"]["used_claude_conservative"], "false");
+        assert_eq!(out["labels"]["used_non_gemini_model"], "false");
     }
 
     /// A long-decode hop is the identical request plus a top-level
@@ -611,7 +766,7 @@ mod aicode_tests {
         let mut raw: Value = serde_json::from_slice(&body()).unwrap();
         raw["continuationToken"] = json!("tok-abc_123==");
         raw["notARealField"] = json!(true);
-        let (out, _) = gemini_to_aicode(&serde_json::to_vec(&raw).unwrap(), "e", "t");
+        let (out, _) = gemini_to_aicode(&serde_json::to_vec(&raw).unwrap(), "e", "t", None, None);
         assert_eq!(out["continuationToken"], "tok-abc_123==");
         assert!(out.get("notARealField").is_none());
     }
@@ -619,11 +774,12 @@ mod aicode_tests {
     /// Captured requests carry `functionDeclarations[].parameters`; the native
     /// key our Anthropic translator emits would be rejected.
     #[test]
-    fn tool_schemas_are_renamed_to_parameters() {
-        let (out, _) = gemini_to_aicode(&body(), "e", "t");
+    fn tool_schemas_are_renamed_to_parameters_with_uppercase_types() {
+        let (out, _) = gemini_to_aicode(&body(), "e", "t", None, None);
         let fd = &out["tools"][0]["functionDeclarations"][0];
         assert!(fd.get("parameters").is_some());
         assert!(fd.get("parametersJsonSchema").is_none());
+        assert_eq!(fd["parameters"]["type"], "OBJECT");
     }
 
     /// The envelope's normalizations still apply — this is the whole reason
@@ -636,19 +792,45 @@ mod aicode_tests {
             "system_instruction": {"parts": [{"text": "sys"}]}
         }))
         .unwrap();
-        let (out, _) = gemini_to_aicode(&raw, "e", "t");
+        let (out, _) = gemini_to_aicode(&raw, "e", "t", None, None);
         assert_eq!(out["contents"][0]["role"], "user", "role normalized");
         assert!(
             out.get("systemInstruction").is_some(),
             "snake_case key renamed"
         );
+        assert_eq!(out["systemInstruction"]["role"], "user");
+        assert_eq!(out["labels"]["last_step_index"], "0");
     }
 
-    /// One conversation is one trajectory: the id is derived from the first
-    /// user message, so a follow-up turn groups with its predecessor instead of
-    /// looking like an unrelated session from the same identity.
     #[test]
-    fn trajectory_is_stable_across_turns_of_one_conversation() {
+    fn thinking_level_is_uppercased_and_clamped_against_fetch_config() {
+        let raw = serde_json::to_vec(&json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "generationConfig": {"thinkingConfig": {"thinkingLevel": "xhigh"}}
+        }))
+        .unwrap();
+        let with_xhigh = vec!["LOW".into(), "MEDIUM".into(), "HIGH".into(), "XHIGH".into()];
+        let (out, _) = gemini_to_aicode(&raw, "e", "t", None, Some(&with_xhigh));
+        assert_eq!(out["generationConfig"]["thinkingConfig"]["thinkingLevel"], "XHIGH");
+
+        let no_xhigh = vec!["LOW".into(), "MEDIUM".into(), "HIGH".into()];
+        let (out, _) = gemini_to_aicode(&raw, "e", "t", None, Some(&no_xhigh));
+        assert_eq!(out["generationConfig"]["thinkingConfig"]["thinkingLevel"], "HIGH");
+
+        let raw_min = serde_json::to_vec(&json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "generationConfig": {"thinkingConfig": {"thinkingLevel": "minimal"}}
+        }))
+        .unwrap();
+        let (out, _) = gemini_to_aicode(&raw_min, "e", "t", None, Some(&no_xhigh));
+        assert_eq!(out["generationConfig"]["thinkingConfig"]["thinkingLevel"], "LOW");
+    }
+
+    /// One conversation is one trajectory/conversation UUID pair: derived from
+    /// the first user message, so a follow-up turn groups with its predecessor
+    /// instead of looking like an unrelated session from the same identity.
+    #[test]
+    fn trajectory_and_conversation_are_stable_uuids_across_turns() {
         let first = serde_json::to_vec(&json!({
             "contents": [{"role": "user", "parts": [{"text": "hello there"}]}]
         }))
@@ -661,16 +843,19 @@ mod aicode_tests {
             ]
         }))
         .unwrap();
-        let (_, a) = gemini_to_aicode(&first, "e", "t");
-        let (_, b) = gemini_to_aicode(&second, "e", "t");
+        let (_, a) = gemini_to_aicode(&first, "e", "t", None, None);
+        let (second_out, b) = gemini_to_aicode(&second, "e", "t", None, None);
         assert_eq!(a, b);
-        assert!(a.starts_with("traj"), "{a}");
+        assert_ne!(a.trajectory_id, a.conversation_id);
+        assert!(uuid::Uuid::parse_str(&a.trajectory_id).is_ok(), "{a:?}");
+        assert!(uuid::Uuid::parse_str(&a.conversation_id).is_ok(), "{a:?}");
+        assert_eq!(second_out["labels"]["last_step_index"], "1");
 
         let other = serde_json::to_vec(&json!({
             "contents": [{"role": "user", "parts": [{"text": "different opener"}]}]
         }))
         .unwrap();
-        let (_, c) = gemini_to_aicode(&other, "e", "t");
+        let (_, c) = gemini_to_aicode(&other, "e", "t", None, None);
         assert_ne!(a, c);
     }
 }
@@ -718,7 +903,7 @@ mod signature_tests {
     fn per_provider(body: &[u8]) -> Vec<Vec<Value>> {
         let cli = gemini_to_gemini_cli(body, "m", "p", "generateContent");
         let ag = gemini_to_antigravity(body, "m", "p", "generateContent");
-        let (aicode, _) = gemini_to_aicode(body, "e", "t");
+        let (aicode, _) = gemini_to_aicode(body, "e", "t", None, None);
         vec![
             model_parts(&cli["request"]["contents"]),
             model_parts(&ag["request"]["contents"]),
@@ -815,7 +1000,7 @@ mod signature_tests {
             call(None)
         ]));
         let mut env = gemini_to_gemini_cli(&body, "m", "p", "generateContent");
-        let (mut flat, _) = gemini_to_aicode(&body, "e", "t");
+        let (mut flat, _) = gemini_to_aicode(&body, "e", "t", None, None);
         assert!(skip_thought_signatures(&mut env));
         assert!(skip_thought_signatures(&mut flat));
         for parts in [model_parts(&env["request"]["contents"]), model_parts(&flat["contents"])] {

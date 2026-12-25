@@ -264,7 +264,37 @@ fn map_with_replaced(
 /// empty-parts filtering, and default safety — so none of those are repeated
 /// here. We deliberately do **not** set a top-level `model`; the caller passes
 /// the bare model to the envelope builder.
+/// Map an Anthropic `output_config.effort` value onto a Gemini `thinkingLevel`,
+/// clamping `xhigh`/`max` and `minimal` when the target model doesn't advertise
+/// them in CLI 1.6.4 `:fetchConfig`.
+fn normalize_thinking_level(model: &str, raw_effort: &str) -> &'static str {
+    let m = model.to_ascii_lowercase();
+    let supports_xhigh = m.contains("helium") || m.contains("neon") || m.contains("hydrogen");
+    let supports_minimal = m.contains("helium")
+        || m.contains("flash-lite")
+        || m.contains("3.6-flash")
+        || m.contains("3.7-flash")
+        || m.contains("3.8-flash");
+    match raw_effort.trim().to_ascii_lowercase().as_str() {
+        "minimal" if supports_minimal => "minimal",
+        "minimal" => "low",
+        "low" => "low",
+        "medium" => "medium",
+        "high" => "high",
+        "xhigh" | "max" if supports_xhigh => "xhigh",
+        _ => "high",
+    }
+}
+
 pub fn claude_to_gemini(req: &Value) -> Value {
+    let model = req.get("model").and_then(|m| m.as_str()).unwrap_or("");
+    claude_to_gemini_for(req, model)
+}
+
+/// Same as [`claude_to_gemini`], using the resolved upstream `model` (after
+/// prefix stripping and `[anthropic_model_map]`) so `thinkingLevel` clamping
+/// matches the target model rather than an alias.
+pub fn claude_to_gemini_for(req: &Value, model: &str) -> Value {
     let mut out = json!({ "contents": [] });
 
     // system instruction (string or array of {type:text,text})
@@ -601,18 +631,17 @@ pub fn claude_to_gemini(req: &Value) -> Value {
             "adaptive" | "auto" => {
                 // v1: pass an explicit effort through as thinkingLevel, else "high".
                 // (Model-aware max-budget lookup is deferred.)
-                // Claude's effort scale goes up to "xhigh"/"max", but Gemini's
-                // thinkingLevel enum only accepts low/medium/high — anything
-                // above "high" (or unrecognized) clamps down to it rather than
-                // getting rejected upstream with an INVALID_ARGUMENT.
-                let effort = req
+                // Model capability sets from antigravity CLI 1.6.4 `:fetchConfig`:
+                // `helium`, `neon`, and `hydrogen` accept `xhigh`; `helium`,
+                // `flash-lite`, and `3.6/3.7/3.8-flash` accept `minimal`. Clamp
+                // unsupported values so other models don't 400 with INVALID_ARGUMENT.
+                let level = req
                     .get("output_config")
                     .and_then(|o| o.get("effort"))
                     .and_then(|e| e.as_str())
-                    .map(|s| s.trim().to_lowercase())
-                    .filter(|s| matches!(s.as_str(), "low" | "medium" | "high"));
-                out["generationConfig"]["thinkingConfig"]["thinkingLevel"] =
-                    json!(effort.unwrap_or_else(|| "high".to_string()));
+                    .map(|s| normalize_thinking_level(model, s))
+                    .unwrap_or("high");
+                out["generationConfig"]["thinkingConfig"]["thinkingLevel"] = json!(level);
                 out["generationConfig"]["thinkingConfig"]["includeThoughts"] = json!(true);
             }
             _ => {}
@@ -1098,5 +1127,35 @@ mod tests {
 
         assert!(events.contains(r#""type":"text""#));
         assert!(events.contains(r#""text":"hello""#));
+    }
+
+    #[test]
+    fn thinking_level_allows_xhigh_and_minimal_per_model_and_clamps_others() {
+        let req = |effort: &str| {
+            json!({
+                "model": "claude-alias",
+                "messages": [{"role": "user", "content": "hi"}],
+                "thinking": {"type": "adaptive"},
+                "output_config": {"effort": effort}
+            })
+        };
+        let level = |model: &str, effort: &str| {
+            claude_to_gemini_for(&req(effort), model)["generationConfig"]["thinkingConfig"]
+                ["thinkingLevel"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(level("gemini-helium-xhigh", "xhigh"), "xhigh");
+        assert_eq!(level("gemini-4-neon-high", "max"), "xhigh");
+        assert_eq!(level("gemini-4-hydrogen-medium", "xhigh"), "xhigh");
+        assert_eq!(level("gemini-4-carbon-high", "xhigh"), "high");
+        assert_eq!(level("gemini-4-argon-high", "max"), "high");
+        assert_eq!(level("gemini-helium-low", "minimal"), "minimal");
+        assert_eq!(level("gemini-3.8-flash-low", "minimal"), "minimal");
+        assert_eq!(level("gemini-3.5-flash-lite", "minimal"), "minimal");
+        assert_eq!(level("gemini-4-carbon-low", "minimal"), "low");
+        assert_eq!(level("", "xhigh"), "high");
+        assert_eq!(level("", "minimal"), "low");
     }
 }

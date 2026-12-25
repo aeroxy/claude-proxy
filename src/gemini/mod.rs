@@ -20,7 +20,7 @@ mod translate;
 
 // Canonical client User-Agents live in `provider`; re-export the ones the
 // `login`/`creds` flows (outside this module) need so there's one source of truth.
-pub(crate) use provider::{gemini_cli_user_agent, ANTIGRAVITY_USER_AGENT};
+pub(crate) use provider::{gemini_cli_user_agent, ANTIGRAVITY_DISCOVERY_USER_AGENT};
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -1031,8 +1031,17 @@ pub(crate) async fn send_aicode_with_rotation(
             project: target.project.clone(),
             logged: false,
         };
-        let (mut payload, trajectory) =
-            translate::gemini_to_aicode(gemini_body, experience, &target.user_tier);
+        let exp_meta =
+            aicode::fetch_experience_meta(client, &target, &access_token, experience).await;
+        let (mut payload, ids) = translate::gemini_to_aicode(
+            gemini_body,
+            experience,
+            &target.user_tier,
+            exp_meta.as_ref().and_then(|m| m.model_enum.as_deref()),
+            exp_meta
+                .as_ref()
+                .map(|m| m.supported_thinking_levels.as_slice()),
+        );
         if force_skip_sig {
             translate::skip_thought_signatures(&mut payload);
         }
@@ -1052,7 +1061,7 @@ pub(crate) async fn send_aicode_with_rotation(
                 bytes,
                 action,
                 stream,
-                &trajectory,
+                &ids,
             )
         })
         .await

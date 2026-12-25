@@ -453,26 +453,33 @@ pub async fn lazy_onboard(account: &mut Account, access_token: &str) -> anyhow::
         }
     }
 
-    let (user_agent, metadata, load_base, onboard_base): (String, serde_json::Value, &str, &str) =
-        match account.provider.as_str() {
-            GEMINI_CLI => (
-                super::gemini_cli_user_agent(""),
-                serde_json::json!({
-                    "ideType": "IDE_UNSPECIFIED",
-                    "platform": "PLATFORM_UNSPECIFIED",
-                    "pluginType": "GEMINI",
-                }),
-                crate::login::CODE_ASSIST,
-                crate::login::CODE_ASSIST,
-            ),
-            ANTIGRAVITY => (
-                super::ANTIGRAVITY_USER_AGENT.to_string(),
-                serde_json::json!({ "ideType": "ANTIGRAVITY" }),
-                crate::login::CODE_ASSIST_DAILY,
-                crate::login::CODE_ASSIST_DAILY,
-            ),
-            other => anyhow::bail!("unknown provider {other} for lazy onboarding"),
-        };
+    let (user_agent, metadata, load_base, onboard_base, account_track): (
+        String,
+        serde_json::Value,
+        &str,
+        &str,
+        Option<&str>,
+    ) = match account.provider.as_str() {
+        GEMINI_CLI => (
+            super::gemini_cli_user_agent(""),
+            serde_json::json!({
+                "ideType": "IDE_UNSPECIFIED",
+                "platform": "PLATFORM_UNSPECIFIED",
+                "pluginType": "GEMINI",
+            }),
+            crate::login::CODE_ASSIST,
+            crate::login::CODE_ASSIST,
+            None,
+        ),
+        ANTIGRAVITY => (
+            super::ANTIGRAVITY_DISCOVERY_USER_AGENT.to_string(),
+            serde_json::json!({ "ideType": "ANTIGRAVITY" }),
+            crate::login::CODE_ASSIST_DAILY,
+            crate::login::CODE_ASSIST_DAILY,
+            Some("consumer"),
+        ),
+        other => anyhow::bail!("unknown provider {other} for lazy onboarding"),
+    };
 
     // Use the dedicated REFRESH_CLIENT (no_proxy) to avoid any proxy loop
     let project_id = crate::login::fetch_project_id(
@@ -483,6 +490,7 @@ pub async fn lazy_onboard(account: &mut Account, access_token: &str) -> anyhow::
         None,
         load_base,
         onboard_base,
+        account_track,
         false,
     )
     .await?;

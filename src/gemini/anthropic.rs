@@ -475,7 +475,7 @@ async fn handle_messages(
     };
 
     let (send, slot_meta) = if matches!(provider_name, models::GEMINI_CLI | models::ANTIGRAVITY) {
-        let gemini_body = atr::claude_to_gemini(&req);
+        let gemini_body = atr::claude_to_gemini_for(&req, bare_model);
         let gemini_bytes = serde_json::to_vec(&gemini_body).unwrap_or_default();
         let payload = if provider_name == models::ANTIGRAVITY {
             translate::gemini_to_antigravity(&gemini_bytes, bare_model, "", action)
@@ -505,7 +505,7 @@ async fn handle_messages(
             Some(c) => c,
             None => return aicode_error(&aicode::AicodeError::Disabled),
         };
-        let gemini_body = atr::claude_to_gemini(&req);
+        let gemini_body = atr::claude_to_gemini_for(&req, bare_model);
         let gemini_bytes = serde_json::to_vec(&gemini_body).unwrap_or_default();
         match super::send_aicode_with_rotation(
             "anthropic",

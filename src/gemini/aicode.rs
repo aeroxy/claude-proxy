@@ -39,21 +39,44 @@
 //!   hours, so `login gemini`'s credential is the one to borrow.
 
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use flate2::write::GzEncoder;
+use flate2::Compression;
 use lazy_static::lazy_static;
 use serde::Deserialize;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use super::creds::{self, Account};
 use super::models::{ANTIGRAVITY, GEMINI_CLI};
+use super::provider::ANTIGRAVITY_DISCOVERY_USER_AGENT;
+use super::translate::AicodeIds;
 use crate::config::AicodeConfig;
 
-/// Client we impersonate. Sent verbatim on every `businessaicode` call;
-/// `auth_method=gcp` is part of the identity, not decoration.
+/// Client we impersonate. Sent verbatim on every `businessaicode` call (except
+/// `:fetchLicenses`, which omits `auth_method=gcp` — see
+/// [`ANTIGRAVITY_DISCOVERY_USER_AGENT`]); `auth_method=gcp` is part of the
+/// identity, not decoration. Matches antigravity CLI 1.6.4 (`cl=1051926885`).
 pub const USER_AGENT: &str =
-    "antigravity/cli/1.1.12 (aidev_client; os_type=darwin; arch=arm64; cl=962369648; auth_method=gcp)";
+    "antigravity/cli/1.6.4 (aidev_client; os_type=darwin; arch=arm64; cl=1051926885; auth_method=gcp; datacollection_opt_in=false; telemetry_force_disabled=true)";
+
+/// Minimum JSON payload size before gzip-compressing request bodies, matching
+/// `:fetchConfig`'s `gzip-request-min-bytes = 1024`.
+pub(crate) const GZIP_MIN_BYTES: usize = 1024;
+
+/// Per-experience metadata extracted from `:fetchConfig`.
+#[derive(Debug, Clone, Default)]
+pub struct ExperienceMeta {
+    /// Lowercased `surfaceConfig.clientModelEnumName` (e.g. `model_placeholder_m564`).
+    pub model_enum: Option<String>,
+    /// Uppercase `model.supportedThinkingLevels` (e.g. `["LOW", "MEDIUM", "HIGH", "XHIGH"]`).
+    pub supported_thinking_levels: Vec<String>,
+}
+
+type ExperienceConfigMap = HashMap<String, ExperienceMeta>;
+type ConfigCacheKey = (String, String, String, String);
 
 /// Where `:fetchLicenses` lives — always the global host, whatever the licence's
 /// own location turns out to be.
@@ -82,6 +105,13 @@ lazy_static! {
     /// they can each fetch once, and both store the same licence.
     static ref SEAT_DISCOVERY: tokio::sync::Mutex<()> = tokio::sync::Mutex::new(());
     static ref LISTING_DISCOVERY: tokio::sync::Mutex<()> = tokio::sync::Mutex::new(());
+
+    /// Cached `:fetchConfig` metadata keyed by `(email_lower, project, location, tier)`.
+    /// Permanent refusals (401/403/404) cache an empty map so we don't retry a
+    /// rejected GET on every request.
+    static ref CONFIG_CACHE: tokio::sync::Mutex<HashMap<ConfigCacheKey, ExperienceConfigMap>> =
+        tokio::sync::Mutex::new(HashMap::new());
+    static ref CONFIG_DISCOVERY: tokio::sync::Mutex<()> = tokio::sync::Mutex::new(());
 }
 
 /// Counter for `X-Aicode-Request-Id`'s `<trajectory>-<n>`. **Process-wide, not
@@ -351,7 +381,8 @@ pub async fn fetch_licences(
         let mut req = client
             .get(&url)
             .bearer_auth(access_token)
-            .header("User-Agent", USER_AGENT);
+            .header("User-Agent", ANTIGRAVITY_DISCOVERY_USER_AGENT)
+            .header("X-Aicode-Account-Track", "business");
         if let Some(p) = user_project {
             req = req.header("x-goog-user-project", p);
         }
@@ -654,17 +685,165 @@ async fn discover_licence(
     Ok(licence)
 }
 
+/// Gzip `payload` when it meets [`GZIP_MIN_BYTES`] and compression actually
+/// shrinks it. Returns `(body, is_gzipped)`. Shared by `aicode` and
+/// `antigravity` to match CLI 1.6.4's `gzip-request-min-bytes = 1024`.
+pub(crate) fn maybe_gzip(payload: Vec<u8>) -> (Vec<u8>, bool) {
+    if payload.len() < GZIP_MIN_BYTES {
+        return (payload, false);
+    }
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    if enc.write_all(&payload).is_err() {
+        return (payload, false);
+    }
+    match enc.finish() {
+        Ok(compressed) if compressed.len() < payload.len() => (compressed, true),
+        _ => (payload, false),
+    }
+}
+
+/// Extract per-experience `clientModelEnumName` (lowercased) and
+/// `supportedThinkingLevels` from a `:fetchConfig` JSON response.
+fn parse_fetch_config(raw: &serde_json::Value) -> ExperienceConfigMap {
+    let mut out = HashMap::new();
+    let Some(exps) = raw.get("availableExperiences").and_then(|a| a.as_array()) else {
+        return out;
+    };
+    for exp in exps {
+        let Some(name) = exp.get("name").and_then(|v| v.as_str()).filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let model_enum = exp
+            .pointer("/surfaceConfig/clientModelEnumName")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase());
+        let supported_thinking_levels = exp
+            .pointer("/model/supportedThinkingLevels")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str())
+                    .map(|s| s.to_ascii_uppercase())
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.insert(
+            name.to_string(),
+            ExperienceMeta {
+                model_enum,
+                supported_thinking_levels,
+            },
+        );
+    }
+    out
+}
+
+/// Best-effort cached `GET :fetchConfig` for `target`. Never fails a request:
+/// returns `None` when the experience is absent or the fetch was refused/failed.
+/// Permanent refusals (`401`/`403`/`404`) cache an empty map so subsequent
+/// requests skip the doomed GET; transient failures are not cached.
+pub async fn fetch_experience_meta(
+    client: &reqwest::Client,
+    target: &Target,
+    access_token: &str,
+    experience: &str,
+) -> Option<ExperienceMeta> {
+    let key = (
+        target.email.to_ascii_lowercase(),
+        target.project.clone(),
+        target.location.clone(),
+        target.user_tier.clone(),
+    );
+    if let Some(map) = CONFIG_CACHE.lock().await.get(&key) {
+        return map.get(experience).cloned();
+    }
+
+    let _guard = CONFIG_DISCOVERY.lock().await;
+    if let Some(map) = CONFIG_CACHE.lock().await.get(&key) {
+        return map.get(experience).cloned();
+    }
+
+    let url = format!(
+        "{}?entitlement.userTier={}",
+        build_url(&target.project, &target.location, "fetchConfig", false),
+        crate::oauth_util::percent_encode(&target.user_tier)
+    );
+    let resp = match client
+        .get(&url)
+        .bearer_auth(access_token)
+        .header("User-Agent", USER_AGENT)
+        .header("x-goog-user-project", &target.project)
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            warn!(
+                "aicode: :fetchConfig failed for {} ({}): {}",
+                target.email,
+                target.project,
+                cause_chain(&e)
+            );
+            return None;
+        }
+    };
+
+    let status = resp.status();
+    if !status.is_success() {
+        warn!(
+            "aicode: :fetchConfig returned {} for {} ({})",
+            status, target.email, target.project
+        );
+        if matches!(
+            status,
+            reqwest::StatusCode::UNAUTHORIZED
+                | reqwest::StatusCode::FORBIDDEN
+                | reqwest::StatusCode::NOT_FOUND
+        ) {
+            CONFIG_CACHE.lock().await.insert(key, HashMap::new());
+        }
+        return None;
+    }
+
+    let raw: serde_json::Value = match resp.json().await {
+        Ok(v) => v,
+        Err(e) => {
+            warn!(
+                "aicode: :fetchConfig parse failed for {} ({}): {}",
+                target.email, target.project, e
+            );
+            return None;
+        }
+    };
+    let map = parse_fetch_config(&raw);
+    debug!(
+        "aicode: cached {} experience configs from :fetchConfig for {} ({})",
+        map.len(),
+        target.email,
+        target.project
+    );
+    let hit = map.get(experience).cloned();
+    CONFIG_CACHE.lock().await.insert(key, map);
+    hit
+}
+
 /// Send an already-translated payload to the seat's regional endpoint.
 ///
 /// Dedicated rather than an arm inside [`super::provider::send_request`]:
-/// this provider needs a project header and the two trajectory headers, which
-/// that signature has nowhere to put, and widening it would touch four
+/// this provider needs a project header and the four `X-Aicode-*` headers,
+/// which that signature has nowhere to put, and widening it would touch four
 /// unrelated call sites.
 ///
-/// `trajectory` groups a multi-turn conversation into one trajectory instead of
-/// N unrelated ones from a single identity — the real client uses a per-session
-/// UUID, and the conversation-derived id gives us the same property. The
+/// `ids` carries the deterministic per-conversation trajectory/conversation
+/// UUIDs (matching `labels.cascade_id` / `labels.root_cascade_id`);
+/// `X-Aicode-Prompt-Id` is a fresh 32-char lowercase hex id per request. The
 /// request id's counter is global, not per-trajectory; see [`REQUEST_SEQ`].
+/// Bodies >= [`GZIP_MIN_BYTES`] are gzip-compressed (`Content-Encoding: gzip`).
+/// `Accept` is omitted to match CLI 1.6.4 (`Accept-Encoding: gzip` stays off
+/// because our reqwest client does not enable gzip response decoding).
 pub async fn send_request(
     client: &reqwest::Client,
     target: &Target,
@@ -672,32 +851,29 @@ pub async fn send_request(
     payload: Vec<u8>,
     action: &str,
     stream: bool,
-    trajectory: &str,
+    ids: &AicodeIds,
 ) -> reqwest::Result<reqwest::Response> {
     let url = build_url(&target.project, &target.location, action, stream);
     let seq = REQUEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let prompt_id = uuid::Uuid::new_v4().simple().to_string();
+    let (body, gzipped) = maybe_gzip(payload);
 
-    client
+    let mut req = client
         .post(&url)
         .bearer_auth(access_token)
         .header("Content-Type", "application/json")
-        .header(
-            "Accept",
-            if stream {
-                "text/event-stream"
-            } else {
-                "application/json"
-            },
-        )
         .header("User-Agent", USER_AGENT)
         // Required for us and not for the real client: we ride gemini-cli's
         // public OAuth client, whose own project we don't own.
         .header("x-goog-user-project", &target.project)
-        .header("X-Aicode-Trajectory-Id", trajectory)
-        .header("X-Aicode-Request-Id", format!("{trajectory}-{seq}"))
-        .body(payload)
-        .send()
-        .await
+        .header("X-Aicode-Conversation-Id", &ids.conversation_id)
+        .header("X-Aicode-Prompt-Id", prompt_id)
+        .header("X-Aicode-Request-Id", format!("{}-{seq}", ids.trajectory_id))
+        .header("X-Aicode-Trajectory-Id", &ids.trajectory_id);
+    if gzipped {
+        req = req.header("Content-Encoding", "gzip");
+    }
+    req.body(body).send().await
 }
 
 /// Where the real client lists a seat's experiences. Not `businessaicode`: the catalogue lives with Cloud Code, only generation lives with the licence.
@@ -1329,5 +1505,44 @@ mod tests {
         assert_eq!(parsed.licenses[0].project, "example-ge-dev");
         assert_eq!(parsed.licenses[0].location, "global");
         assert_eq!(parsed.licenses[0].user_tier, "gcp-ge-plus-tier");
+    }
+
+    #[test]
+    fn maybe_gzip_respects_threshold_and_roundtrips() {
+        let small = vec![b'a'; GZIP_MIN_BYTES - 1];
+        let (out, gz) = maybe_gzip(small.clone());
+        assert!(!gz);
+        assert_eq!(out, small);
+
+        let large = vec![b'a'; GZIP_MIN_BYTES + 200];
+        let (out, gz) = maybe_gzip(large.clone());
+        assert!(gz);
+        assert!(out.len() < large.len());
+        let mut decoded = Vec::new();
+        std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(&out[..]), &mut decoded)
+            .unwrap();
+        assert_eq!(decoded, large);
+    }
+
+    #[test]
+    fn parse_fetch_config_extracts_model_enum_and_thinking_levels() {
+        let raw = serde_json::json!({
+            "availableExperiences": [{
+                "name": "gemini-helium-medium",
+                "model": {
+                    "supportedThinkingLevels": ["MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH"]
+                },
+                "surfaceConfig": {
+                    "clientModelEnumName": "MODEL_PLACEHOLDER_M564"
+                }
+            }]
+        });
+        let map = parse_fetch_config(&raw);
+        let meta = map.get("gemini-helium-medium").unwrap();
+        assert_eq!(meta.model_enum.as_deref(), Some("model_placeholder_m564"));
+        assert_eq!(
+            meta.supported_thinking_levels,
+            vec!["MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH"]
+        );
     }
 }

@@ -24,17 +24,24 @@ const PLACEHOLDER_REASON_DESC: &str = "Brief explanation of why you are calling 
 /// stripped. (Note: `minimum`/`maximum` are deliberately NOT here — kept as-is,
 /// matching CLIProxyAPI.)
 const UNSUPPORTED_CONSTRAINTS: &[&str] = &[
-    "minLength",
-    "maxLength",
     "exclusiveMinimum",
     "exclusiveMaximum",
-    "pattern",
-    "minItems",
-    "maxItems",
     "uniqueItems",
     "format",
     "default",
     "examples",
+];
+
+/// Constraints that Gemini's native `businessaicode` endpoint accepts (observed
+/// in antigravity CLI 1.6.4 captures), so `clean_for_gemini` keeps them as-is
+/// while `clean_for_antigravity` (Claude VALIDATED mode) still strips them into
+/// description hints.
+const GEMINI_SUPPORTED_CONSTRAINTS: &[&str] = &[
+    "minLength",
+    "maxLength",
+    "pattern",
+    "minItems",
+    "maxItems",
 ];
 
 /// Schema keywords/metadata the upstream doesn't support — stripped after any
@@ -125,12 +132,20 @@ fn clean(node: &mut Value, add_placeholder: bool, is_root: bool) {
     }
 
     // Move scalar unsupported constraints into the description before removal.
-    for &key in UNSUPPORTED_CONSTRAINTS {
+    let mut strip_constraints = |key: &str| {
         if let Some(val) = obj.get(key) {
             if !val.is_object() && !val.is_array() {
                 let hint = format!("{}: {}", key, value_to_string(val));
                 append_hint(obj, &hint);
             }
+        }
+    };
+    for &key in UNSUPPORTED_CONSTRAINTS {
+        strip_constraints(key);
+    }
+    if add_placeholder {
+        for &key in GEMINI_SUPPORTED_CONSTRAINTS {
+            strip_constraints(key);
         }
     }
 
@@ -157,6 +172,11 @@ fn clean(node: &mut Value, add_placeholder: bool, is_root: bool) {
     // Strip unsupported keywords + x-* extensions at this node.
     for &key in UNSUPPORTED_CONSTRAINTS {
         obj.remove(key);
+    }
+    if add_placeholder {
+        for &key in GEMINI_SUPPORTED_CONSTRAINTS {
+            obj.remove(key);
+        }
     }
     for &key in REMOVE_METADATA {
         obj.remove(key);
@@ -475,6 +495,39 @@ fn append_hint(obj: &mut Map<String, Value>, hint: &str) {
     obj.insert("description".into(), json!(combine(&existing, hint)));
 }
 
+/// Convert JSON-Schema lowercase `type` strings (`object`, `string`, ...) to
+/// Gemini's protobuf-style uppercase names (`OBJECT`, `STRING`, ...), matching
+/// real antigravity CLI 1.6.4 `functionDeclarations[].parameters`. Only apply
+/// to protobuf `Schema` positions (`parameters`, `responseSchema`), never to
+/// `responseJsonSchema`.
+pub fn uppercase_types(node: &mut Value) {
+    let Some(obj) = node.as_object_mut() else {
+        return;
+    };
+    if let Some(Value::String(t)) = obj.get_mut("type") {
+        let upper = match t.to_ascii_lowercase().as_str() {
+            "object" => Some("OBJECT"),
+            "string" => Some("STRING"),
+            "integer" => Some("INTEGER"),
+            "number" => Some("NUMBER"),
+            "boolean" => Some("BOOLEAN"),
+            "array" => Some("ARRAY"),
+            _ => None,
+        };
+        if let Some(u) = upper {
+            *t = u.to_string();
+        }
+    }
+    if let Some(props) = obj.get_mut("properties").and_then(|p| p.as_object_mut()) {
+        for child in props.values_mut() {
+            uppercase_types(child);
+        }
+    }
+    if let Some(items) = obj.get_mut("items") {
+        uppercase_types(items);
+    }
+}
+
 /// Mirror gjson's `.String()` for scalar coercion.
 fn value_to_string(v: &Value) -> String {
     match v {
@@ -483,5 +536,69 @@ fn value_to_string(v: &Value) -> String {
         Value::Bool(b) => b.to_string(),
         Value::Number(n) => n.to_string(),
         other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gemini_keeps_supported_constraints_and_antigravity_strips_them() {
+        let input = json!({
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 32,
+                    "pattern": "^[a-z]+$",
+                    "format": "uri"
+                },
+                "tags": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "minItems": 1,
+                    "maxItems": 5,
+                    "uniqueItems": true
+                }
+            }
+        });
+
+        let gem = clean_for_gemini(input.clone());
+        let name = &gem["properties"]["name"];
+        assert_eq!(name["minLength"], 1);
+        assert_eq!(name["maxLength"], 32);
+        assert_eq!(name["pattern"], "^[a-z]+$");
+        assert!(name.get("format").is_none());
+        let tags = &gem["properties"]["tags"];
+        assert_eq!(tags["minItems"], 1);
+        assert_eq!(tags["maxItems"], 5);
+        assert!(tags.get("uniqueItems").is_none());
+
+        let ag = clean_for_antigravity(input);
+        let name = &ag["properties"]["name"];
+        assert!(name.get("minLength").is_none());
+        assert!(name.get("maxLength").is_none());
+        assert!(name.get("pattern").is_none());
+        let tags = &ag["properties"]["tags"];
+        assert!(tags.get("minItems").is_none());
+        assert!(tags.get("maxItems").is_none());
+    }
+
+    #[test]
+    fn uppercase_types_skips_property_named_type() {
+        let mut s = json!({
+            "type": "object",
+            "properties": {
+                "type": {"type": "string"},
+                "items": {"type": "array", "items": {"type": "integer"}}
+            }
+        });
+        uppercase_types(&mut s);
+        assert_eq!(s["type"], "OBJECT");
+        assert_eq!(s["properties"]["type"]["type"], "STRING");
+        assert_eq!(s["properties"]["items"]["type"], "ARRAY");
+        assert_eq!(s["properties"]["items"]["items"]["type"], "INTEGER");
     }
 }
