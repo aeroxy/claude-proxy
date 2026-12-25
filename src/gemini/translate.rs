@@ -612,24 +612,25 @@ fn backfill_response_name(mut resp: Value, fallback: &str) -> Value {
     resp
 }
 
-fn first_user_text(env: &Value) -> Option<&str> {
-    let contents = env["request"].get("contents").and_then(|c| c.as_array())?;
-    for content in contents {
-        if content.get("role").and_then(|r| r.as_str()) == Some("user") {
-            // Not just the first part: a turn can open with an image.
-            let text = content
-                .get("parts")
-                .and_then(|p| p.as_array())
-                .into_iter()
-                .flatten()
-                .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
-                .find(|t| !t.is_empty());
-            if text.is_some() {
-                return text;
-            }
-        }
+/// What tells one conversation from another: the first user turn's first text,
+/// or all its parts when it has none (an image-only opener). Later turns don't
+/// change it.
+fn conversation_seed(env: &Value) -> Option<String> {
+    let parts = env["request"]["contents"]
+        .as_array()?
+        .iter()
+        .find(|c| c["role"] == "user")?["parts"]
+        .as_array()
+        .filter(|p| !p.is_empty())?;
+    // Not just the first part: a turn can open with an image.
+    let text = parts
+        .iter()
+        .filter_map(|p| p["text"].as_str())
+        .find(|t| !t.is_empty());
+    match text {
+        Some(t) => Some(t.to_string()),
+        None => serde_json::to_string(parts).ok(),
     }
-    None
 }
 
 /// Deterministic RFC-4122 v4-shaped UUID derived from `(namespace, seed)`.
@@ -647,10 +648,10 @@ fn stable_uuid(seed: &str, namespace: &str) -> String {
 }
 
 fn stable_aicode_ids(env: &Value) -> AicodeIds {
-    if let Some(text) = first_user_text(env) {
+    if let Some(seed) = conversation_seed(env) {
         return AicodeIds {
-            trajectory_id: stable_uuid(text, "aicode-trajectory"),
-            conversation_id: stable_uuid(text, "aicode-conversation"),
+            trajectory_id: stable_uuid(&seed, "aicode-trajectory"),
+            conversation_id: stable_uuid(&seed, "aicode-conversation"),
         };
     }
     AicodeIds {
@@ -666,9 +667,9 @@ fn stable_aicode_ids(env: &Value) -> AicodeIds {
 /// guaranteed stable across Rust versions, which is fine: grouping only has to
 /// hold for the life of a conversation.
 fn stable_session_id(env: &Value) -> String {
-    if let Some(text) = first_user_text(env) {
+    if let Some(seed) = conversation_seed(env) {
         let mut h = DefaultHasher::new();
-        text.hash(&mut h);
+        seed.hash(&mut h);
         let n = (h.finish() & 0x7FFF_FFFF_FFFF_FFFF) as i64;
         return format!("-{}", n);
     }
@@ -921,6 +922,25 @@ mod aicode_tests {
         let (_, a) = gemini_to_aicode(&raw, "e", "t", None, None);
         let (_, b) = gemini_to_aicode(&raw, "e", "t", None, None);
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn ids_are_stable_when_the_opening_turn_has_no_text() {
+        let ids = |contents: Value| {
+            let raw = serde_json::to_vec(&json!({ "contents": contents })).unwrap();
+            gemini_to_aicode(&raw, "e", "t", None, None).1
+        };
+        let image = |data: &str| {
+            json!({"role": "user", "parts": [{"inlineData": {"mimeType": "image/png", "data": data}}]})
+        };
+        let first = ids(json!([image("aaaa")]));
+        let second = ids(json!([
+            image("aaaa"),
+            {"role": "model", "parts": [{"text": "a cat"}]},
+            {"role": "user", "parts": [{"text": "what colour?"}]}
+        ]));
+        assert_eq!(first, second);
+        assert_ne!(first, ids(json!([image("bbbb")])));
     }
 
     #[test]
