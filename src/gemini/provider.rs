@@ -141,8 +141,7 @@ pub fn gemini_cli_user_agent(model: &str) -> String {
     format!("GeminiCLI-tui/{GEMINI_CLI_VERSION}/{model} ({}; {}; terminal) google-api-nodejs-client/10.9.0", node_os(), node_arch())
 }
 
-/// Send the (already-translated) `payload` to the upstream for `provider`.
-pub async fn send_request(
+fn build_request(
     client: &reqwest::Client,
     provider: &str,
     model: &str,
@@ -150,12 +149,12 @@ pub async fn send_request(
     payload: Vec<u8>,
     action: &str,
     stream: bool,
-) -> reqwest::Result<reqwest::Response> {
+) -> reqwest::RequestBuilder {
     let url = if provider == VERTEX {
         let (project_id, region, model_id) = match parse_vertex_model(model) {
             Some(v) => v,
             None => {
-                return client.post("invalid-vertex-model-format").send().await;
+                return client.post("invalid-vertex-model-format");
             }
         };
         build_vertex_url(&project_id, &region, &model_id, action, stream)
@@ -194,7 +193,22 @@ pub async fn send_request(
         _ => req,
     };
 
-    req.body(payload).send().await
+    req.body(payload)
+}
+
+/// Send the (already-translated) `payload` to the upstream for `provider`.
+pub async fn send_request(
+    client: &reqwest::Client,
+    provider: &str,
+    model: &str,
+    access_token: &str,
+    payload: Vec<u8>,
+    action: &str,
+    stream: bool,
+) -> reqwest::Result<reqwest::Response> {
+    build_request(client, provider, model, access_token, payload, action, stream)
+        .send()
+        .await
 }
 
 /// Generic SSE pump: stream an upstream `reqwest::Response` line-by-line into a
@@ -305,4 +319,40 @@ fn transform_sse_line(line: &str) -> Option<String> {
     // Unwrap `.response`; fall back to forwarding the original payload.
     let out = translate::unwrap_sse_payload(payload).unwrap_or_else(|| payload.to_string());
     Some(format!("data: {out}\n\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn antigravity_omits_accept_and_gzips_while_siblings_stay_unchanged() {
+        let client = reqwest::Client::new();
+        let big = vec![b'a'; super::super::aicode::GZIP_MIN_BYTES + 64];
+
+        let ag_small = build_request(&client, ANTIGRAVITY, "gemini-3.5-flash-lite", "t", b"{}".to_vec(), "streamGenerateContent", true)
+            .build()
+            .unwrap();
+        assert!(ag_small.headers().get("accept").is_none());
+        assert!(ag_small.headers().get("content-encoding").is_none());
+        assert_eq!(ag_small.headers().get("user-agent").unwrap(), ANTIGRAVITY_USER_AGENT);
+
+        let ag_big = build_request(&client, ANTIGRAVITY, "gemini-3.5-flash-lite", "t", big.clone(), "generateContent", false)
+            .build()
+            .unwrap();
+        assert!(ag_big.headers().get("accept").is_none());
+        assert_eq!(ag_big.headers().get("content-encoding").unwrap(), "gzip");
+
+        let cli = build_request(&client, GEMINI_CLI, "gemini-2.5-pro", "t", big.clone(), "streamGenerateContent", true)
+            .build()
+            .unwrap();
+        assert_eq!(cli.headers().get("accept").unwrap(), "text/event-stream");
+        assert!(cli.headers().get("content-encoding").is_none());
+
+        let vtx = build_request(&client, VERTEX, "proj/us-central1/gemini-2.5-pro", "t", big, "generateContent", false)
+            .build()
+            .unwrap();
+        assert_eq!(vtx.headers().get("accept").unwrap(), "application/json");
+        assert!(vtx.headers().get("content-encoding").is_none());
+    }
 }

@@ -135,7 +135,7 @@ pub fn gemini_to_aicode(
         })
         .unwrap_or(0);
 
-    if out.get("labels").is_none() {
+    if !out.get("labels").is_some_and(Value::is_object) {
         out["labels"] = json!({});
     }
     if let Some(labels) = out.get_mut("labels").and_then(Value::as_object_mut) {
@@ -857,6 +857,19 @@ mod aicode_tests {
         .unwrap();
         let (_, c) = gemini_to_aicode(&other, "e", "t", None, None);
         assert_ne!(a, c);
+    }
+
+    #[test]
+    fn non_object_labels_are_replaced_with_defaults() {
+        let raw = serde_json::to_vec(&json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "labels": null
+        }))
+        .unwrap();
+        let (out, ids) = gemini_to_aicode(&raw, "e", "t", Some("MODEL_PLACEHOLDER_M1"), None);
+        assert_eq!(out["labels"]["cascade_id"], ids.conversation_id);
+        assert_eq!(out["labels"]["model_enum"], "model_placeholder_m1");
+        assert_eq!(out["labels"]["last_step_index"], "0");
     }
 }
 

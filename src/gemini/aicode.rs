@@ -107,8 +107,8 @@ lazy_static! {
     static ref LISTING_DISCOVERY: tokio::sync::Mutex<()> = tokio::sync::Mutex::new(());
 
     /// Cached `:fetchConfig` metadata keyed by `(email_lower, project, location, tier)`.
-    /// Permanent refusals (401/403/404) cache an empty map so we don't retry a
-    /// rejected GET on every request.
+    /// Permanent refusals (`403`/`404`) cache an empty map so we don't retry a
+    /// rejected GET on every request; `401` and transient failures are not cached.
     static ref CONFIG_CACHE: tokio::sync::Mutex<HashMap<ConfigCacheKey, ExperienceConfigMap>> =
         tokio::sync::Mutex::new(HashMap::new());
     static ref CONFIG_DISCOVERY: tokio::sync::Mutex<()> = tokio::sync::Mutex::new(());
@@ -743,10 +743,26 @@ fn parse_fetch_config(raw: &serde_json::Value) -> ExperienceConfigMap {
 
 /// Best-effort cached `GET :fetchConfig` for `target`. Never fails a request:
 /// returns `None` when the experience is absent or the fetch was refused/failed.
-/// Permanent refusals (`401`/`403`/`404`) cache an empty map so subsequent
-/// requests skip the doomed GET; transient failures are not cached.
+/// Permanent refusals (`403`/`404`) cache an empty map so subsequent requests
+/// skip the doomed GET; `401` (which may simply be a stale token) and transient
+/// failures are not cached.
 pub async fn fetch_experience_meta(
     client: &reqwest::Client,
+    target: &Target,
+    access_token: &str,
+    experience: &str,
+) -> Option<ExperienceMeta> {
+    let url = format!(
+        "{}?entitlement.userTier={}",
+        build_url(&target.project, &target.location, "fetchConfig", false),
+        crate::oauth_util::percent_encode(&target.user_tier)
+    );
+    fetch_experience_meta_at(client, &url, target, access_token, experience).await
+}
+
+async fn fetch_experience_meta_at(
+    client: &reqwest::Client,
+    url: &str,
     target: &Target,
     access_token: &str,
     experience: &str,
@@ -766,13 +782,8 @@ pub async fn fetch_experience_meta(
         return map.get(experience).cloned();
     }
 
-    let url = format!(
-        "{}?entitlement.userTier={}",
-        build_url(&target.project, &target.location, "fetchConfig", false),
-        crate::oauth_util::percent_encode(&target.user_tier)
-    );
     let resp = match client
-        .get(&url)
+        .get(url)
         .bearer_auth(access_token)
         .header("User-Agent", USER_AGENT)
         .header("x-goog-user-project", &target.project)
@@ -797,11 +808,11 @@ pub async fn fetch_experience_meta(
             "aicode: :fetchConfig returned {} for {} ({})",
             status, target.email, target.project
         );
+        // Only 403/404 are permanent for this licence triple; 401 can happen on
+        // a stale token before refresh and must not poison the cache.
         if matches!(
             status,
-            reqwest::StatusCode::UNAUTHORIZED
-                | reqwest::StatusCode::FORBIDDEN
-                | reqwest::StatusCode::NOT_FOUND
+            reqwest::StatusCode::FORBIDDEN | reqwest::StatusCode::NOT_FOUND
         ) {
             CONFIG_CACHE.lock().await.insert(key, HashMap::new());
         }
@@ -830,6 +841,38 @@ pub async fn fetch_experience_meta(
     hit
 }
 
+fn build_request(
+    client: &reqwest::Client,
+    target: &Target,
+    access_token: &str,
+    payload: Vec<u8>,
+    action: &str,
+    stream: bool,
+    ids: &AicodeIds,
+) -> reqwest::RequestBuilder {
+    let url = build_url(&target.project, &target.location, action, stream);
+    let seq = REQUEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let prompt_id = uuid::Uuid::new_v4().simple().to_string();
+    let (body, gzipped) = maybe_gzip(payload);
+
+    let mut req = client
+        .post(&url)
+        .bearer_auth(access_token)
+        .header("Content-Type", "application/json")
+        .header("User-Agent", USER_AGENT)
+        // Required for us and not for the real client: we ride gemini-cli's
+        // public OAuth client, whose own project we don't own.
+        .header("x-goog-user-project", &target.project)
+        .header("X-Aicode-Conversation-Id", &ids.conversation_id)
+        .header("X-Aicode-Prompt-Id", prompt_id)
+        .header("X-Aicode-Request-Id", format!("{}-{seq}", ids.trajectory_id))
+        .header("X-Aicode-Trajectory-Id", &ids.trajectory_id);
+    if gzipped {
+        req = req.header("Content-Encoding", "gzip");
+    }
+    req.body(body)
+}
+
 /// Send an already-translated payload to the seat's regional endpoint.
 ///
 /// Dedicated rather than an arm inside [`super::provider::send_request`]:
@@ -853,27 +896,9 @@ pub async fn send_request(
     stream: bool,
     ids: &AicodeIds,
 ) -> reqwest::Result<reqwest::Response> {
-    let url = build_url(&target.project, &target.location, action, stream);
-    let seq = REQUEST_SEQ.fetch_add(1, Ordering::Relaxed);
-    let prompt_id = uuid::Uuid::new_v4().simple().to_string();
-    let (body, gzipped) = maybe_gzip(payload);
-
-    let mut req = client
-        .post(&url)
-        .bearer_auth(access_token)
-        .header("Content-Type", "application/json")
-        .header("User-Agent", USER_AGENT)
-        // Required for us and not for the real client: we ride gemini-cli's
-        // public OAuth client, whose own project we don't own.
-        .header("x-goog-user-project", &target.project)
-        .header("X-Aicode-Conversation-Id", &ids.conversation_id)
-        .header("X-Aicode-Prompt-Id", prompt_id)
-        .header("X-Aicode-Request-Id", format!("{}-{seq}", ids.trajectory_id))
-        .header("X-Aicode-Trajectory-Id", &ids.trajectory_id);
-    if gzipped {
-        req = req.header("Content-Encoding", "gzip");
-    }
-    req.body(body).send().await
+    build_request(client, target, access_token, payload, action, stream, ids)
+        .send()
+        .await
 }
 
 /// Where the real client lists a seat's experiences. Not `businessaicode`: the catalogue lives with Cloud Code, only generation lives with the licence.
@@ -1544,5 +1569,108 @@ mod tests {
             meta.supported_thinking_levels,
             vec!["MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH"]
         );
+    }
+
+    async fn spawn_sequence_server(
+        responses: Vec<(&'static str, &'static str)>,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_clone = hits.clone();
+        tokio::spawn(async move {
+            for (status, body) in responses {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                hits_clone.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        (format!("http://{addr}/fetchConfig"), hits)
+    }
+
+    #[tokio::test]
+    async fn fetch_experience_meta_caches_403_but_retries_401_and_500() {
+        let ok_body = r#"{"availableExperiences":[{"name":"gemini-helium-medium","model":{"supportedThinkingLevels":["LOW","MEDIUM","HIGH","XHIGH"]},"surfaceConfig":{"clientModelEnumName":"MODEL_PLACEHOLDER_M564"}}]}"#;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let (url_403, hits_403) = spawn_sequence_server(vec![
+            ("403 Forbidden", "{}"),
+            ("200 OK", ok_body),
+        ])
+        .await;
+        let t_403 = Target {
+            email: "cfg-403@example.com".into(),
+            ..target()
+        };
+        assert!(fetch_experience_meta_at(&client, &url_403, &t_403, "tok", "gemini-helium-medium").await.is_none());
+        assert!(fetch_experience_meta_at(&client, &url_403, &t_403, "tok", "gemini-helium-medium").await.is_none());
+        assert_eq!(hits_403.load(Ordering::SeqCst), 1, "403 must be cached");
+
+        let (url_401, hits_401) = spawn_sequence_server(vec![
+            ("401 Unauthorized", "{}"),
+            ("200 OK", ok_body),
+        ])
+        .await;
+        let t_401 = Target {
+            email: "cfg-401@example.com".into(),
+            ..target()
+        };
+        assert!(fetch_experience_meta_at(&client, &url_401, &t_401, "stale", "gemini-helium-medium").await.is_none());
+        let meta = fetch_experience_meta_at(&client, &url_401, &t_401, "fresh", "gemini-helium-medium").await.unwrap();
+        assert_eq!(meta.model_enum.as_deref(), Some("model_placeholder_m564"));
+        assert_eq!(hits_401.load(Ordering::SeqCst), 2, "401 must not poison cache");
+
+        let (url_500, hits_500) = spawn_sequence_server(vec![
+            ("500 Internal Server Error", "{}"),
+            ("200 OK", ok_body),
+        ])
+        .await;
+        let t_500 = Target {
+            email: "cfg-500@example.com".into(),
+            ..target()
+        };
+        assert!(fetch_experience_meta_at(&client, &url_500, &t_500, "tok", "gemini-helium-medium").await.is_none());
+        let meta = fetch_experience_meta_at(&client, &url_500, &t_500, "tok", "gemini-helium-medium").await.unwrap();
+        assert_eq!(meta.model_enum.as_deref(), Some("model_placeholder_m564"));
+        assert_eq!(hits_500.load(Ordering::SeqCst), 2, "500 must not be cached");
+    }
+
+    #[test]
+    fn build_request_omits_accept_gzips_large_bodies_and_sets_aicode_headers() {
+        let client = reqwest::Client::new();
+        let ids = AicodeIds {
+            trajectory_id: "11111111-1111-4111-8111-111111111111".into(),
+            conversation_id: "22222222-2222-4222-8222-222222222222".into(),
+        };
+
+        let small = build_request(&client, &target(), "tok", b"{}".to_vec(), "streamGenerateContent", true, &ids)
+            .build()
+            .unwrap();
+        assert!(small.headers().get("accept").is_none());
+        assert!(small.headers().get("accept-encoding").is_none());
+        assert!(small.headers().get("content-encoding").is_none());
+        assert_eq!(small.headers().get("x-goog-user-project").unwrap(), "example-ge-prod");
+        assert_eq!(small.headers().get("x-aicode-conversation-id").unwrap(), &ids.conversation_id);
+        assert_eq!(small.headers().get("x-aicode-trajectory-id").unwrap(), &ids.trajectory_id);
+        let req_id = small.headers().get("x-aicode-request-id").unwrap().to_str().unwrap();
+        assert!(req_id.starts_with(&format!("{}-", ids.trajectory_id)), "{req_id}");
+        let prompt_id = small.headers().get("x-aicode-prompt-id").unwrap().to_str().unwrap();
+        assert_eq!(prompt_id.len(), 32);
+        assert!(prompt_id.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+
+        let large = build_request(&client, &target(), "tok", vec![b'a'; GZIP_MIN_BYTES + 128], "generateContent", false, &ids)
+            .build()
+            .unwrap();
+        assert!(large.headers().get("accept").is_none());
+        assert_eq!(large.headers().get("content-encoding").unwrap(), "gzip");
     }
 }
