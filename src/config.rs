@@ -605,7 +605,7 @@ fn validate_aicode(cfg: &mut AicodeConfig) -> Result<(), String> {
         .take()
         .map(|e| e.trim().to_string())
         .filter(|e| !e.is_empty());
-    validate_licence_overrides("[aicode]", &mut cfg.region, &mut cfg.project);
+    validate_licence_overrides(&mut cfg.region, &mut cfg.project);
     let listed = cfg.accounts.len();
     let mut seen = std::collections::HashSet::new();
     let mut kept = Vec::with_capacity(listed);
@@ -720,12 +720,12 @@ fn validate_antigravity(cfg: &mut AntigravityConfig) -> Result<(), String> {
     validate_account_slots("[[antigravity.accounts]]", &mut cfg.accounts)
 }
 
-fn validate_licence_overrides(table: &str, region: &mut Option<String>, project: &mut Option<String>) {
+fn validate_licence_overrides(region: &mut Option<String>, project: &mut Option<String>) {
     if let Some(r) = region.as_deref() {
         // Trimmed like `project` below: both are trimmed again where they are read.
         if !crate::gemini::aicode::valid_location(r.trim()) {
             warn!(
-                "{table} region {:?} is not hostname-safe; ignoring it and falling back to discovery",
+                "[aicode] region {:?} is not hostname-safe; ignoring it and falling back to discovery",
                 r
             );
             *region = None;
@@ -737,7 +737,7 @@ fn validate_licence_overrides(table: &str, region: &mut Option<String>, project:
         // treatment as `region` — see `aicode::valid_project`.
         if !crate::gemini::aicode::valid_project(p.trim()) {
             warn!(
-                "{table} project {:?} is not a valid project id; ignoring it and falling back to discovery",
+                "[aicode] project {:?} is not a valid project id; ignoring it and falling back to discovery",
                 p
             );
             *project = None;

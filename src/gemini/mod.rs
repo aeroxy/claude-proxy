@@ -250,7 +250,7 @@ async fn list_models(client: &reqwest::Client, state: &Arc<GeminiState>) -> Resp
     // Presence of `[aicode]` is what makes the provider available, so the config check is the whole gate.
     let mut aicode_json = None;
     if let Some(aicode_cfg) = state.aicode.as_ref() {
-        match aicode::fetch_models_json(client, aicode_cfg, &state.auth_dirs).await {
+        match aicode::fetch_models_json(client, aicode_cfg, &state.auth_dirs, &state.aicode_cursor).await {
             Ok(json) => {
                 aicode_json = Some(json);
             }

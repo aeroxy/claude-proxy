@@ -720,6 +720,7 @@ fn fetch_config_request(
         .bearer_auth(access_token)
         .header("User-Agent", USER_AGENT)
         .header("x-goog-user-project", &target.project)
+        .timeout(FETCH_CONFIG_TIMEOUT)
 }
 
 /// Best-effort cached `GET :fetchConfig` for `target`. Never fails a request:
@@ -759,7 +760,6 @@ async fn fetch_experience_meta_at(
     }
 
     let resp = match fetch_config_request(client, url, target, access_token)
-        .timeout(FETCH_CONFIG_TIMEOUT)
         .send()
         .await
     {
@@ -883,14 +883,38 @@ pub async fn send_request(
 /// licence's own host. Cloud Code's `:fetchAvailableModels`, used before 1.12.1,
 /// lists fewer experiences than the seat can generate with.
 ///
+/// Starts at the seat `cursor` points to and tries the others in turn, without
+/// moving it.
+///
 /// Any failure is an `Err` so the caller can fall back to `[settings] models_file`;
 /// an empty answer is one too, since it would otherwise hide that fallback.
 pub async fn fetch_models_json(
     client: &reqwest::Client,
     cfg: &AicodeConfig,
     auth_dirs: &[PathBuf],
+    cursor: &creds::SeatCursor,
 ) -> anyhow::Result<serde_json::Value> {
-    let (target, token) = resolve(client, &seat_configs(cfg)[0], auth_dirs)
+    let seats = seat_configs(cfg);
+    let len = seats.len();
+    let start = cursor.current(len);
+    let mut listing = seat_listing(client, &seats[start], auth_dirs).await;
+    for attempt in 1..len {
+        let Err(e) = &listing else { break };
+        let idx = (start + attempt - 1) % len;
+        let email = seats[idx].account_email.as_deref().unwrap_or_default();
+        warn!("models: aicode slot={idx} ({email}) unavailable: {e}");
+        listing = seat_listing(client, &seats[(start + attempt) % len], auth_dirs).await;
+    }
+    listing
+}
+
+/// One seat's catalogue, rendered.
+async fn seat_listing(
+    client: &reqwest::Client,
+    seat: &AicodeConfig,
+    auth_dirs: &[PathBuf],
+) -> anyhow::Result<serde_json::Value> {
+    let (target, token) = resolve(client, seat, auth_dirs)
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))?;
 
@@ -969,12 +993,38 @@ mod tests {
             &reqwest::Client::new(),
             &fully_configured(),
             std::slice::from_ref(&dir),
+            &creds::SeatCursor::default(),
         )
         .await
         .unwrap_err()
         .to_string();
         std::fs::remove_dir_all(&dir).ok();
         assert!(err.contains("Auth refresh failed"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_listing_starts_at_the_cursor_and_tries_the_other_seats() {
+        let dir = expired_seat_credential("listing-seats");
+        let seat = |email: &str| crate::config::AicodeAccountSlot {
+            email: email.to_string(),
+            project: Some("example-ge-prod".to_string()),
+            region: Some("us".to_string()),
+            user_tier: Some("gcp-ge-plus-tier".to_string()),
+        };
+        let cfg = AicodeConfig {
+            accounts: vec![seat("seat@example.com"), seat("gone@example.com")],
+            ..Default::default()
+        };
+        let cursor = creds::SeatCursor::default();
+        cursor.advance_from(cursor.ticket());
+        let err = fetch_models_json(&reqwest::Client::new(), &cfg, std::slice::from_ref(&dir), &cursor)
+            .await
+            .unwrap_err()
+            .to_string();
+        std::fs::remove_dir_all(&dir).ok();
+        // Only seat 0 has a credential to refresh, so its error coming last means seat 1 went first.
+        assert!(err.contains("Auth refresh failed"), "{err}");
+        assert_eq!(cursor.current(2), 1, "a listing leaves the cursor alone");
     }
 
     fn write_seat(dir: &std::path::Path, email: &str) {
@@ -1009,6 +1059,24 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("aicode-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn fetch_config_is_a_get_with_the_tier_in_the_query() {
+        let mut t = target();
+        t.user_tier = "a+tier".to_string();
+        let req = fetch_config_request(&reqwest::Client::new(), &fetch_config_url(&t), &t, "tok")
+            .build()
+            .unwrap();
+        assert_eq!(req.method(), reqwest::Method::GET);
+        assert_eq!(
+            req.url().as_str(),
+            "https://businessaicode.us.rep.googleapis.com/v1beta/projects/example-ge-prod/locations/us:fetchConfig?entitlement.userTier=a%2Btier"
+        );
+        assert_eq!(req.headers()["authorization"], "Bearer tok");
+        assert_eq!(req.headers()["user-agent"], USER_AGENT);
+        assert_eq!(req.headers()["x-goog-user-project"], "example-ge-prod");
+        assert_eq!(req.timeout(), Some(&FETCH_CONFIG_TIMEOUT));
     }
 
     /// The two hosts are different deployments, not aliases — the global host
