@@ -79,7 +79,7 @@ request it with the prefix the router expects:
   (`{"project": <project_id>}`). The response `models` map is keyed by model id, and
   each value carries `displayName` / `maxTokens` / `maxOutputTokens`, which are
   mapped straight through.
-- **aicode** → `POST cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels` with the licence triple (`{"project", "entitlement": {"userTier"}, "location"}`), sent with the seat holder's **antigravity** credential and rendered as Antigravity's own picker. It needs more than the other two to get right, see [the aicode listing](#the-listing-is-the-seats-catalogue-fetched-with-the-antigravity-credential).
+- **aicode** → `GET businessaicode…/locations/<l>:fetchConfig?entitlement.userTier=<tier>` on the licence's own host, with generation's `gemini-cli` credential; each entry of `availableExperiences` is a model. See [the aicode listing](#the-listing-is-the-seats-fetchconfig-catalogue).
 
 These calls send the same hardcoded client headers as the generate path (see
 [Per-provider headers](#requestresponse-transform) below). If a provider's live
@@ -367,34 +367,19 @@ explicit `thinkingConfig` from the caller.
 `strip_for_count_tokens` removes `model` and `project`, so the experience name
 never reaches the wire and no licence is spent.
 
-### The listing is the seat's catalogue, fetched with the antigravity credential
+### The listing is the seat's `:fetchConfig` catalogue
 
-`GET /v1beta/models` fetches the experience list live, with the call the real Antigravity client makes: `POST cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels` with `{"project", "entitlement": {"userTier"}, "location"}`. The three values are the same licence triple generation uses, so the listing resolves its target the same way (`aicode::resolve_target`, which `aicode::resolve` also uses). It skips generation's gemini-cli token, though: that credential is refreshed only if `:fetchLicenses` has to run. An earlier version of this page concluded the catalogue was unreachable with any durable credential. It is reachable, and the trap is that the body, not the token, selects the catalogue: `{"project"}` alone gets the consumer one from any token, so the seat's list looks like it needs a different identity when it only needs a different body.
+`GET /v1beta/models` fetches the experience list live, with the call antigravity CLI 1.6.4 makes: `GET :fetchConfig?entitlement.userTier=<tier>` on the licence's regional `businessaicode` host, with `x-goog-user-project` set to the licence project and the `auth_method=gcp` User-Agent. It sends with the same credential and licence generation uses, so a setup that can generate can list.
 
-What decides the answer, each measured against the real account:
+Every entry of `availableExperiences` is listed, in Google's order: `name` is the model id, `model.displayName` / `inputTokenLimit` / `outputTokenLimit` carry over, and the description is `Backend model: <model.modelId>`. The CLI's agent picker (`agySurfaceConfig.agentExperiences`) shows one fewer: it leaves out the flash-lite the CLI uses for web search and commit messages, which generates like the rest.
 
-| request | answer |
-| --- | --- |
-| the seat holder's `antigravity` credential, full body, `auth_method=gcp` User-Agent | 200, the seat's catalogue (17 models) |
-| the same, body `{"project"}` only, or an empty body | 200, the 33-model **consumer** catalogue |
-| the same, antigravity's consumer User-Agent (`auth_method=consumer`) | 200, a different 11-model list |
-| the same, no User-Agent | 403 `The caller does not have permission` |
-| the same, a project the account holds no licence for | 403 `Permission denied on resource project` |
-| the same, a tier the account does not hold, or a location that is not that project's (the `us` project with `global`) | 403 `The selected license is not valid` |
-| the same, `location` missing | 500 `Unknown Error` |
-| the same, `project` missing | 400 `Invalid resource field value in the request` |
-| the borrowed `gemini-cli` credential, any body, either host, either client's User-Agent | 403 `The caller does not have permission` |
-| the same, with `x-goog-user-project` set to the licence project | 403 `Cloud Code Private API has not been used in project … or it is disabled` |
-| the borrowed `gemini-cli` credential on `:retrieveUserQuotaSummary` (which returns the same picker), body `{"project"}`, either User-Agent | 403 `The caller does not have permission` |
-| the borrowed `gemini-cli` credential on `:retrieveUserQuota` | 200, but a different list: gemini-cli's own models (what `gemini-cli/` lists), not the seat's experiences |
+The `userTier` must be the licence's own. Another tier is a 403 `The selected license is not valid`.
 
-So three things have to line up. The credential is the seat holder's **antigravity** one, not the `gemini-cli` one that aicode generates with (same account, found by email and never "the only one", because another account would be refused anyway). The User-Agent is the `auth_method=gcp` one aicode sends on generation. The body is the licence triple from `:fetchLicenses` and nothing else, with no `x-goog-user-project`. No workforce token is involved, but the OAuth client counts as well as the licence: with everything else equal, the same account's `gemini-cli` token is refused (the `gemini-cli` rows above). The server validates the triple against the caller's licence.
+Before 1.12.1 the listing used Cloud Code's `:fetchAvailableModels` with the seat holder's **antigravity** credential. On 2026-12-26 that answered 24 experiences where `:fetchConfig` answered 29: the four Helium levels and `gemini-3.5-flash-lite` were missing, and all five generate.
 
-What is listed is what Antigravity's picker shows: the `agentModelSorts` groups (11 ids, "Recommended"), in Google's order, which `retrieveUserQuotaSummary` returns too. The other entries of `models` are helper roles (web search, commit messages, image generation) and legacy aliases that the client never lists. A response with no picker lists everything, sorted by id. Each entry's description is `Backend model: <vertexModelId>`, and its limits are `maxTokens` / `maxOutputTokens`.
+The list is the licence's entitlement, not regional availability, so it can include a model that generation on that licence's region then 404s on.
 
-The list is the entitlement, not regional availability. It is identical for the `global` and the `us` licence, and it includes `gemini-3.1-pro-low` and `-high`, which generation on a `us` licence refuses (`404 Model gemini-3.1-pro-preview is not available in us region`). Antigravity itself shows that model and fails on it the same way, so we list it too, to match Google's picker.
-
-A failed fetch (a refused call, an empty answer) logs a warning with the reason and falls back to `[settings] models_file` under an `"aicode"` key; the warning names that file, or says none is set. A seat holder with no antigravity credential falls back the same way but is logged at debug, since that is the normal state for anyone who only ran `login gemini`. Either way this is cosmetic: routing is prefix-based, so an experience absent from the listing still works when named.
+A failed fetch (a refused call, an empty answer) logs a warning with the reason and falls back to `[settings] models_file` under an `"aicode"` key; the warning names that file, or says none is set. This is cosmetic: routing is prefix-based, so an experience absent from the listing still works when named.
 
 ### Config
 
@@ -408,19 +393,19 @@ account_email = "<seat-holder>"     # which stored gemini cred; the only field n
 
 `account_email` is needed only when credentials for more than one account are on disk; with several and none named, the request is refused rather than guessed. One login stored in both auth dirs counts as one account, and the earlier dir's file is borrowed (`creds::distinct_accounts`, shared with the antigravity selector).
 
-The `GET /v1beta/models` listing is fetched live (see above), and it needs an `antigravity` credential, which generation does not (`claude-proxy login antigravity`). By default that is the seat holder's, the same account as `account_email`. `[settings] models_file` with an `"aicode"` key is only the fallback for when that fetch fails, exactly like the other providers. `[aicode]` also makes the provider "available" for the listing, since it has no credential of its own to discover.
+The `GET /v1beta/models` listing is fetched live (see above) with the seat holder's `gemini-cli` credential, the one `account_email` selects. `[settings] models_file` with an `"aicode"` key is only the fallback for when that fetch fails, exactly like the other providers. `[aicode]` also makes the provider "available" for the listing, since it has no credential of its own to discover.
 
 #### `[aicode.models]`: list from a different account or licence
 
 ```toml
 [aicode.models]
-account_email = "<whoever>"   # required: which stored antigravity cred fetches the list
+account_email = "<whoever>"   # required: whose credential fetches the list
 # project     = "…"           # which of that account's licences; discovered when it holds exactly one
 # region      = "us"          # with project and user_tier all set, :fetchLicenses is skipped
 # user_tier   = "gcp-ge-plus-tier"
 ```
 
-The listing needs nothing generation does, so it can be pointed at any account that holds a licence, which need not be the seat generation borrows. With the table set, the seat holder is never consulted (a machine with no `gemini-cli` credential can still list), the named account's antigravity credential sends the call, and the licence triple is resolved for *that* account, because the server validates the triple against the caller (the rows above). `:fetchLicenses` works with the antigravity token, so `project` alone is enough, and that one refreshed token serves both discovery and the catalogue call. The licence cache is keyed by account and configured project: a different selection never reuses the seat's licence, even on the same account, while an identical one shares the entry, which holds the same licence either way. A missing credential for that account is logged at warn rather than debug, since the table names it on purpose. The listing then shows that account's catalogue, which can differ from the seat's if their tiers differ; routing is by prefix, so generation is unaffected.
+It can be pointed at any account that holds a licence, which need not be the seat generation borrows. With the table set, the seat holder is never consulted. The named account's `gemini-cli` credential sends the call; an account with only an `antigravity` login uses that one, which `:fetchConfig` also accepts. The licence triple is resolved for *that* account, and that one refreshed token serves both discovery and the catalogue call. The licence cache is keyed by account and configured project: a different selection never reuses the seat's licence, even on the same account, while an identical one shares the entry, which holds the same licence either way. The listing then shows that account's catalogue, which can differ from the seat's if their tiers differ; routing is by prefix, so generation is unaffected.
 
 No `[aicode]` → the provider is off and `aicode/*` 404s; nothing else changes.
 Errors distinguish what the upstream's own 403 never does — it returns the same

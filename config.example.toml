@@ -208,9 +208,9 @@ account_email = "you@example.com"
 # the same 403 text as a wrong region or a wrong account.
 # user_tier = "gcp-ge-plus-tier"
 
-# The GET /v1beta/models listing needs an antigravity credential (`claude-proxy login
-# antigravity`) and, by default, uses the seat holder's. Uncomment to list from a
-# different account or licence instead: the seat holder is then never consulted, and
+# The GET /v1beta/models listing uses the seat holder's credential and licence.
+# Uncomment to list from a different account or licence instead (its `gemini-cli`
+# login, or its `antigravity` one): the seat holder is then never consulted, and
 # `project` / `region` / `user_tier` are that account's, not the seat's.
 # [aicode.models]
 # account_email = "me@example.com"

@@ -745,6 +745,31 @@ fn parse_fetch_config(raw: &serde_json::Value) -> ExperienceConfigMap {
     out
 }
 
+/// The seat's `:fetchConfig`, the CLI's catalogue of experiences.
+///
+/// The `userTier` must be the licence's own: another one is a 403 "The selected
+/// license is not valid". So the target comes from [`resolve_target`].
+fn fetch_config_url(target: &Target) -> String {
+    format!(
+        "{}?entitlement.userTier={}",
+        build_url(&target.project, &target.location, "fetchConfig", false),
+        crate::oauth_util::percent_encode(&target.user_tier)
+    )
+}
+
+fn fetch_config_request(
+    client: &reqwest::Client,
+    url: &str,
+    target: &Target,
+    access_token: &str,
+) -> reqwest::RequestBuilder {
+    client
+        .get(url)
+        .bearer_auth(access_token)
+        .header("User-Agent", USER_AGENT)
+        .header("x-goog-user-project", &target.project)
+}
+
 /// Best-effort cached `GET :fetchConfig` for `target`. Never fails a request:
 /// returns `None` when the experience is absent or the fetch was refused/failed.
 /// Permanent refusals (`403`/`404`) cache an empty map so subsequent requests
@@ -760,11 +785,7 @@ pub async fn fetch_experience_meta(
     access_token: &str,
     experience: &str,
 ) -> Option<ExperienceMeta> {
-    let url = format!(
-        "{}?entitlement.userTier={}",
-        build_url(&target.project, &target.location, "fetchConfig", false),
-        crate::oauth_util::percent_encode(&target.user_tier)
-    );
+    let url = fetch_config_url(target);
     fetch_experience_meta_at(client, &url, target, access_token, experience).await
 }
 
@@ -785,12 +806,8 @@ async fn fetch_experience_meta_at(
         return map.get(experience).cloned();
     }
 
-    let resp = match client
-        .get(url)
+    let resp = match fetch_config_request(client, url, target, access_token)
         .timeout(FETCH_CONFIG_TIMEOUT)
-        .bearer_auth(access_token)
-        .header("User-Agent", USER_AGENT)
-        .header("x-goog-user-project", &target.project)
         .send()
         .await
     {
@@ -908,109 +925,78 @@ pub async fn send_request(
         .await
 }
 
-/// Where the real client lists a seat's experiences. Not `businessaicode`: the catalogue lives with Cloud Code, only generation lives with the licence.
-const CATALOGUE_URL: &str = "https://cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels";
-
-/// The catalogue request body, exactly as the real client sends it: the licence triple and nothing else.
+/// The credential of the account `[aicode.models]` names.
 ///
-/// The server checks it against the caller's licences: a project they do not hold is a 403, a tier or a location that is not that project's is a 403 "The selected license is not valid", a missing location is a 500. So it must come from [`resolve_target`], never be assembled from parts. Leave `entitlement` out and the call still answers 200, but with the *consumer* catalogue, which is how this listing was once judged unreachable.
-fn catalogue_body(target: &Target) -> serde_json::Value {
-    serde_json::json!({
-        "project": target.project,
-        "entitlement": { "userTier": target.user_tier },
-        "location": target.location,
-    })
-}
-
-/// The `antigravity` credential of the account that holds the seat.
-///
-/// Not the `gemini-cli` one that [`resolve`] borrows: that credential gets 403 "The caller does not have permission" on this call for every body shape, while the same account's antigravity credential gets the seat's list. Selected by email and never "the only one", because another account would be refused anyway and the miss names the fix.
-fn antigravity_account_for(accounts: Vec<Account>, email: &str) -> Option<Account> {
-    accounts
+/// `:fetchConfig` answers either kind. `gemini-cli` comes first as the one
+/// generation uses; `antigravity` keeps a table set up with only that login
+/// working. Selected by email and never "the only one", because the licence is
+/// validated against the caller.
+fn listing_account_for(accounts: Vec<Account>, email: &str) -> Option<Account> {
+    let mut named: Vec<Account> = accounts
         .into_iter()
-        .find(|a| a.provider == ANTIGRAVITY && a.email.eq_ignore_ascii_case(email))
+        .filter(|a| a.email.eq_ignore_ascii_case(email))
+        .collect();
+    let pick = [GEMINI_CLI, ANTIGRAVITY]
+        .iter()
+        .find_map(|kind| named.iter().position(|a| a.provider == *kind))?;
+    Some(named.swap_remove(pick))
 }
 
-/// [`fetch_models_json`]'s error when the seat holder has no antigravity credential.
+/// The licence triple the catalogue is fetched for, and the token it is fetched with.
 ///
-/// A type of its own so the caller can tell it from a failed call: it is the normal state for anyone who only ran `login gemini`, which is all generation needs, so it is not worth a warning on every listing.
-#[derive(Debug)]
-pub struct NoAntigravityCredential(String);
-
-impl std::fmt::Display for NoAntigravityCredential {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "no antigravity credential for {}: run `claude-proxy login antigravity` with that account to list aicode models (generating with `aicode/<experience>` does not need it)",
-            self.0
-        )
-    }
-}
-
-impl std::error::Error for NoAntigravityCredential {}
-
-/// The licence triple the catalogue is fetched for, and the antigravity token it is fetched with.
-///
-/// With `[aicode.models]` that is the account and licence it names, and the seat holder is never consulted: the listing needs nothing generation does, so a machine with no `gemini-cli` credential at all can still list. Without it, the seat holder's antigravity credential and the triple generation resolves. Either way the credential and the triple belong to one account, because the server validates the triple against the caller.
+/// Without `[aicode.models]` this is what generation resolves for the first
+/// seat. With it, the account and licence it names, and the seat holder is never
+/// consulted.
 async fn listing_source(
     client: &reqwest::Client,
     cfg: &AicodeConfig,
     auth_dirs: &[PathBuf],
 ) -> anyhow::Result<(Target, String)> {
-    // Read where each path needs it, so a listing that fails before that
-    // point never scans the auth dirs.
-    let antigravity_accounts = || async {
-        let dirs = auth_dirs.to_vec();
-        tokio::task::spawn_blocking(move || creds::discover_accounts(&dirs))
+    let Some(m) = &cfg.models else {
+        return resolve(client, &seat_configs(cfg)[0], auth_dirs)
             .await
-            .unwrap_or_default()
+            .map_err(|e| anyhow::anyhow!("{e}"));
     };
 
-    if let Some(m) = &cfg.models {
-        let email = m.account_email.trim();
-        let account = antigravity_account_for(antigravity_accounts().await, email)
-            .ok_or_else(|| NoAntigravityCredential(email.to_string()))?;
-        // `resolve_target` reads only the licence overrides, which are this table's.
-        let pick = AicodeConfig {
-            account_email: Some(email.to_string()),
-            project: m.project.clone(),
-            region: m.region.clone(),
-            user_tier: m.user_tier.clone(),
-            models: None,
-            accounts: Vec::new(),
-            max_requests_per_slot: 0,
-        };
-        // Discovery and the catalogue send with this one credential, so one
-        // refresh serves both: a token discovery refreshed and then dropped
-        // would be refreshed again if its write-back had failed.
-        let token = creds::ensure_fresh(&account).await?;
-        let target = resolve_target(client, &pick, &account, Some(&token), Table::Listing)
-            .await
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-        return Ok((target, token));
-    }
-
-    // Not `resolve`: this call sends with the seat holder's antigravity
-    // credential, so the gemini-cli token is refreshed only if discovery runs.
-    let first_seat = seat_configs(cfg);
-    let seat_cfg = &first_seat[0];
-    let seat = resolve_account(seat_cfg, auth_dirs)
+    let email = m.account_email.trim();
+    let dirs = auth_dirs.to_vec();
+    let accounts = tokio::task::spawn_blocking(move || creds::discover_accounts(&dirs))
         .await
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-    let target = resolve_target(client, seat_cfg, &seat, None, Table::Seat)
-        .await
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-    let account = antigravity_account_for(antigravity_accounts().await, &target.email)
-        .ok_or_else(|| NoAntigravityCredential(target.email.clone()))?;
+        .unwrap_or_default();
+    let account = listing_account_for(accounts, email).ok_or_else(|| {
+        anyhow::anyhow!(
+            "no credential for `[aicode.models] account_email = \"{email}\"`: run \
+             `claude-proxy login gemini` with that account"
+        )
+    })?;
+    // `resolve_target` reads only the licence overrides, which are this table's.
+    let pick = AicodeConfig {
+        account_email: Some(email.to_string()),
+        project: m.project.clone(),
+        region: m.region.clone(),
+        user_tier: m.user_tier.clone(),
+        models: None,
+        accounts: Vec::new(),
+        max_requests_per_slot: 0,
+    };
+    // Discovery and the catalogue send with this one credential, so one refresh
+    // serves both: a token discovery refreshed and then dropped would be
+    // refreshed again if its write-back had failed.
     let token = creds::ensure_fresh(&account).await?;
+    let target = resolve_target(client, &pick, &account, Some(&token), Table::Listing)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
     Ok((target, token))
 }
 
 /// The seat's experience catalogue as a `{"models":[...]}` Gemini listing, for `GET /v1beta/models`.
 ///
-/// This is the call the real Antigravity client makes, with two things that decide which catalogue comes back. The `auth_method=gcp` User-Agent: under antigravity's consumer one the same call answers 200 with a different, smaller list, and with no User-Agent it is a 403. And the licence triple from [`resolve_target`] in the body, see [`catalogue_body`]. No `x-goog-user-project`: the call authorizes on the caller's licence, not on a billing project.
+/// Fetched with the call antigravity CLI 1.6.4 makes, `:fetchConfig` on the
+/// licence's own host. Cloud Code's `:fetchAvailableModels`, used before 1.12.1,
+/// lists fewer experiences than the seat can generate with.
 ///
-/// Needs an antigravity credential, for the seat holder or for `[aicode.models]`'s account, which generation does not; without one the `Err` is a [`NoAntigravityCredential`]. Any failure is an `Err` so the caller can fall back to `[settings] models_file`; an empty answer is one too, since it would otherwise hide that fallback.
+/// Any failure is an `Err` so the caller can fall back to `[settings] models_file`;
+/// an empty answer is one too, since it would otherwise hide that fallback.
 pub async fn fetch_models_json(
     client: &reqwest::Client,
     cfg: &AicodeConfig,
@@ -1018,24 +1004,20 @@ pub async fn fetch_models_json(
 ) -> anyhow::Result<serde_json::Value> {
     let (target, token) = listing_source(client, cfg, auth_dirs).await?;
 
-    let resp = client
-        .post(CATALOGUE_URL)
-        .bearer_auth(&token)
-        .header("Content-Type", "application/json")
-        .header("User-Agent", USER_AGENT)
-        .json(&catalogue_body(&target))
+    let resp = fetch_config_request(client, &fetch_config_url(&target), &target, &token)
         .send()
-        .await?;
+        .await
+        .map_err(|e| anyhow::anyhow!("fetchConfig failed: {}", cause_chain(&e)))?;
     let status = resp.status();
     let text = resp.text().await?;
     if !status.is_success() {
-        anyhow::bail!("fetchAvailableModels returned status {status}: {text}");
+        anyhow::bail!("fetchConfig returned status {status}: {text}");
     }
 
     let raw: serde_json::Value = serde_json::from_str(&text)?;
     let models = super::models::aicode_models_json(&raw);
     if models.is_empty() {
-        anyhow::bail!("fetchAvailableModels returned no models");
+        anyhow::bail!("fetchConfig returned no experiences");
     }
     Ok(serde_json::json!({ "models": models }))
 }
@@ -1065,39 +1047,30 @@ mod tests {
         }
     }
 
-    /// Pinned as an exact value on purpose: an extra field is a 400 risk, and a missing one flips the answer to the consumer catalogue or a 500.
     #[test]
-    fn catalogue_body_is_the_licence_triple_and_nothing_else() {
-        assert_eq!(
-            catalogue_body(&target()),
-            serde_json::json!({
-                "project": "example-ge-prod",
-                "entitlement": { "userTier": "gcp-ge-plus-tier" },
-                "location": "us",
-            })
-        );
+    fn the_listing_account_prefers_its_gemini_credential() {
+        let accounts = vec![
+            account(ANTIGRAVITY, "me@example.com"),
+            account(GEMINI_CLI, "other@example.com"),
+            account(GEMINI_CLI, "Me@Example.com"),
+        ];
+        let hit = listing_account_for(accounts, "me@example.com").unwrap();
+        assert_eq!((hit.provider.as_str(), hit.email.as_str()), (GEMINI_CLI, "Me@Example.com"));
     }
 
+    /// A table set up before the listing could use `gemini-cli` keeps working,
+    /// and another account's credential never stands in.
     #[test]
-    fn the_catalogue_borrows_the_seat_holders_antigravity_credential() {
-        let accounts = vec![
-            account(GEMINI_CLI, "seat@example.com"),
-            account(ANTIGRAVITY, "other@example.com"),
-            account(ANTIGRAVITY, "Seat@Example.com"),
-        ];
-        let hit = antigravity_account_for(accounts, "seat@example.com").unwrap();
+    fn the_listing_account_falls_back_to_antigravity_and_never_to_another_email() {
+        let accounts = || {
+            vec![
+                account(GEMINI_CLI, "other@example.com"),
+                account(ANTIGRAVITY, "me@example.com"),
+            ]
+        };
+        let hit = listing_account_for(accounts(), "me@example.com").unwrap();
         assert_eq!(hit.provider, ANTIGRAVITY);
-        assert_eq!(hit.email, "Seat@Example.com");
-    }
-
-    /// Another account's antigravity credential must never stand in: the licence is validated against the caller.
-    #[test]
-    fn no_antigravity_credential_for_the_seat_holder_is_none() {
-        let accounts = vec![
-            account(GEMINI_CLI, "seat@example.com"),
-            account(ANTIGRAVITY, "other@example.com"),
-        ];
-        assert!(antigravity_account_for(accounts, "seat@example.com").is_none());
+        assert!(listing_account_for(accounts(), "nobody@example.com").is_none());
     }
 
     /// An expired gemini-cli credential with no refresh token, for the seat
@@ -1123,28 +1096,21 @@ mod tests {
         }
     }
 
-    /// The listing sends with the antigravity credential, so when config names
-    /// the whole licence the gemini-cli token is left alone, and one that cannot
-    /// refresh no longer sinks the listing. The seat holder's email is still
-    /// resolved: it is what finds the antigravity credential.
+    /// The listing sends with the seat's own `gemini-cli` token, as generation
+    /// does, even when config names the whole licence.
     #[tokio::test]
-    async fn a_fully_configured_listing_leaves_the_gemini_token_alone() {
-        let dir = expired_seat_credential("configured");
+    async fn a_listing_sends_with_the_seats_gemini_token() {
+        let dir = expired_seat_credential("listing");
         let err = fetch_models_json(
             &reqwest::Client::new(),
             &fully_configured(),
             std::slice::from_ref(&dir),
         )
         .await
-        .unwrap_err();
+        .unwrap_err()
+        .to_string();
         std::fs::remove_dir_all(&dir).ok();
-        // The listing logs this type at debug instead of warning, so it must survive as itself.
-        assert!(err.is::<NoAntigravityCredential>(), "{err}");
-        assert!(
-            err.to_string()
-                .contains("no antigravity credential for seat@example.com"),
-            "{err}"
-        );
+        assert!(err.contains("Auth refresh failed"), "{err}");
     }
 
     fn models_table(email: &str) -> AicodeConfig {
@@ -1205,10 +1171,9 @@ mod tests {
         .await
         .unwrap_err();
         std::fs::remove_dir_all(&dir).ok();
-        assert!(err.is::<NoAntigravityCredential>(), "{err}");
         assert!(
             err.to_string()
-                .contains("no antigravity credential for me@example.com"),
+                .contains("no credential for `[aicode.models] account_email = \"me@example.com\"`"),
             "{err}"
         );
     }
@@ -1267,23 +1232,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
         assert!(err.contains("could not discover the licence for lister@example.com"), "{err}");
         assert!(err.contains("`[aicode.models] project`"), "{err}");
-    }
-
-    /// Discovery authenticates with the gemini-cli token, so a listing that has
-    /// to discover still refreshes it.
-    #[tokio::test]
-    async fn a_listing_that_must_discover_still_refreshes() {
-        let dir = expired_seat_credential("discovers");
-        let cfg = AicodeConfig {
-            user_tier: None,
-            ..fully_configured()
-        };
-        let err = fetch_models_json(&reqwest::Client::new(), &cfg, std::slice::from_ref(&dir))
-            .await
-            .unwrap_err()
-            .to_string();
-        std::fs::remove_dir_all(&dir).ok();
-        assert!(err.contains("Auth refresh failed"), "{err}");
     }
 
     /// The two hosts are different deployments, not aliases — the global host

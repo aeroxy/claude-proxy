@@ -179,8 +179,8 @@ pub struct AicodeAccountSlot {
 /// when all three are set) must be one this account holds.
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct AicodeModelsConfig {
-    /// Which stored `antigravity` credential to fetch with (`claude-proxy
-    /// login antigravity`). Not the `gemini-cli` one generation borrows.
+    /// Whose stored credential fetches the list: that account's `gemini-cli`
+    /// one (`claude-proxy login gemini`), else its `antigravity` one.
     pub account_email: String,
     /// Licence project to list. Discovered when this account holds exactly one.
     #[serde(default)]
