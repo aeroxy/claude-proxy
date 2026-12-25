@@ -295,7 +295,10 @@ fn aicode_error(e: &aicode::AicodeError) -> Response<ProxyBody> {
 
 /// Prepare a `vertex` request (the `gemini-cli`, `antigravity`, and `aicode`
 /// paths go through the rotation helpers directly).
-async fn prepare_vertex(req: &Value) -> Result<(Vec<u8>, String), Response<ProxyBody>> {
+async fn prepare_vertex(
+    req: &Value,
+    bare_model: &str,
+) -> Result<(Vec<u8>, String), Response<ProxyBody>> {
     let access_token = match creds::get_vertex_token().await {
         Ok(t) => t,
         Err(e) => {
@@ -307,7 +310,9 @@ async fn prepare_vertex(req: &Value) -> Result<(Vec<u8>, String), Response<Proxy
             ));
         }
     };
-    let gemini_body = atr::claude_to_gemini(req);
+    // The model id, not the client's alias: thinking levels are clamped per model.
+    let model_id = bare_model.rsplit('/').next().unwrap_or(bare_model);
+    let gemini_body = atr::claude_to_gemini_for(req, model_id);
     let gemini_bytes = serde_json::to_vec(&gemini_body).unwrap_or_default();
     Ok((gemini_bytes, access_token))
 }
@@ -526,7 +531,7 @@ async fn handle_messages(
             Err(super::AicodeSendError::Transport(e)) => (Err(e), None),
         }
     } else {
-        let (payload, access_token) = match prepare_vertex(&req).await {
+        let (payload, access_token) = match prepare_vertex(&req, bare_model).await {
             Ok(v) => v,
             Err(resp) => return resp,
         };
@@ -743,7 +748,7 @@ async fn handle_count_tokens(
             }
         }
     } else {
-        let (payload, access_token) = match prepare_vertex(&req).await {
+        let (payload, access_token) = match prepare_vertex(&req, bare_model).await {
             Ok(v) => v,
             Err(resp) => return resp,
         };
