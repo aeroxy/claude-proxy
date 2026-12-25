@@ -187,12 +187,18 @@ fn normalize_aicode_thinking_level(out: &mut Value, supported: Option<&[String]>
     let mut level = raw.trim().to_ascii_uppercase();
     if let Some(levels) = supported.filter(|l| !l.is_empty()) {
         if !levels.iter().any(|l| l == &level) {
-            level = match level.as_str() {
-                "XHIGH" | "MAX" if levels.iter().any(|l| l == "HIGH") => "HIGH".to_string(),
-                "MINIMAL" if levels.iter().any(|l| l == "LOW") => "LOW".to_string(),
-                _ if levels.iter().any(|l| l == "HIGH") => "HIGH".to_string(),
-                _ => levels[levels.len() - 1].clone(),
+            // Nearest first, so a low request isn't raised to `HIGH` only
+            // because `LOW` is missing.
+            let nearest: &[&str] = match level.as_str() {
+                "MAX" => &["XHIGH", "HIGH"],
+                "MINIMAL" | "LOW" => &["LOW", "MEDIUM", "HIGH"],
+                _ => &["HIGH"],
             };
+            level = nearest
+                .iter()
+                .find(|want| levels.iter().any(|l| l == *want))
+                .map(|want| want.to_string())
+                .unwrap_or_else(|| levels[levels.len() - 1].clone());
         }
     }
     *level_val = json!(level);
@@ -824,6 +830,50 @@ mod aicode_tests {
         .unwrap();
         let (out, _) = gemini_to_aicode(&raw_min, "e", "t", None, Some(&no_xhigh));
         assert_eq!(out["generationConfig"]["thinkingConfig"]["thinkingLevel"], "LOW");
+
+        let no_low = vec!["MEDIUM".into(), "HIGH".into()];
+        let (out, _) = gemini_to_aicode(&raw_min, "e", "t", None, Some(&no_low));
+        assert_eq!(out["generationConfig"]["thinkingConfig"]["thinkingLevel"], "MEDIUM");
+
+        let raw_max = serde_json::to_vec(&json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "generationConfig": {"thinkingConfig": {"thinkingLevel": "max"}}
+        }))
+        .unwrap();
+        let (out, _) = gemini_to_aicode(&raw_max, "e", "t", None, Some(&with_xhigh));
+        assert_eq!(out["generationConfig"]["thinkingConfig"]["thinkingLevel"], "XHIGH");
+    }
+
+    /// Only the Gemini cleaner keeps constraints and uppercases types, and only
+    /// in protobuf `Schema` positions.
+    #[test]
+    fn antigravity_schema_casing_follows_the_cleaner_and_position() {
+        let raw = serde_json::to_vec(&json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "tools": [{"functionDeclarations": [{"name": "f", "parametersJsonSchema": {
+                "type": "object",
+                "properties": {"a": {"type": "string", "maxLength": 4}}
+            }}]}],
+            "generationConfig": {
+                "responseSchema": {"type": "object"},
+                "responseJsonSchema": {"type": "object"}
+            }
+        }))
+        .unwrap();
+
+        let out = gemini_to_antigravity(&raw, "gemini-3.8-flash", "p", "generateContent");
+        let params = &out["request"]["tools"][0]["functionDeclarations"][0]["parameters"];
+        assert_eq!(params["type"], "OBJECT");
+        assert_eq!(params["properties"]["a"]["maxLength"], 4);
+        let gc = &out["request"]["generationConfig"];
+        assert_eq!(gc["responseSchema"]["type"], "OBJECT");
+        assert_eq!(gc["responseJsonSchema"]["type"], "object");
+
+        let out = gemini_to_antigravity(&raw, "claude-sonnet-4-6", "p", "generateContent");
+        let params = &out["request"]["tools"][0]["functionDeclarations"][0]["parameters"];
+        assert_eq!(params["type"], "object");
+        assert!(params["properties"]["a"].get("maxLength").is_none());
+        assert_eq!(out["request"]["generationConfig"]["responseSchema"]["type"], "object");
     }
 
     /// One conversation is one trajectory/conversation UUID pair: derived from
