@@ -629,6 +629,8 @@ fn conversation_seed(env: &Value) -> Option<String> {
         .find(|t| !t.is_empty());
     match text {
         Some(t) => Some(t.to_string()),
+        // Empty text alone would give every such conversation the same id.
+        None if parts.iter().all(|p| p.get("text").is_some()) => None,
         None => serde_json::to_string(parts).ok(),
     }
 }
@@ -941,6 +943,17 @@ mod aicode_tests {
         ]));
         assert_eq!(first, second);
         assert_ne!(first, ids(json!([image("bbbb")])));
+
+        let session = |data: &str| {
+            let raw = serde_json::to_vec(&json!({ "contents": [image(data)] })).unwrap();
+            let out = gemini_to_antigravity(&raw, "gemini-3.8-flash", "p", "generateContent");
+            out["request"]["sessionId"].clone()
+        };
+        assert_eq!(session("aaaa"), session("aaaa"));
+        assert_ne!(session("aaaa"), session("bbbb"));
+
+        let empty = json!([{"role": "user", "parts": [{"text": ""}]}]);
+        assert_ne!(ids(empty.clone()), ids(empty));
     }
 
     #[test]
