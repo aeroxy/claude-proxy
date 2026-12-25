@@ -33,9 +33,9 @@ const UNSUPPORTED_CONSTRAINTS: &[&str] = &[
 ];
 
 /// Constraints that Gemini's native `businessaicode` endpoint accepts (observed
-/// in antigravity CLI 1.6.4 captures), so `clean_for_gemini` keeps them as-is
-/// while `clean_for_antigravity` (Claude VALIDATED mode) still strips them into
-/// description hints.
+/// in antigravity CLI 1.6.4 captures), so `clean_for_gemini` (`aicode`, and
+/// most `antigravity` models) keeps them as-is while `clean_for_antigravity`
+/// (Claude VALIDATED mode) still strips them into description hints.
 const GEMINI_SUPPORTED_CONSTRAINTS: &[&str] = &[
     "minLength",
     "maxLength",

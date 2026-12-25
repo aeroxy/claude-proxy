@@ -29,7 +29,7 @@ pub(crate) const ANTIGRAVITY_USER_AGENT: &str =
 /// Antigravity's `auth_method`-less `User-Agent` used on track-scoped discovery
 /// calls (`:loadCodeAssist` with `X-Aicode-Account-Track: consumer`, and
 /// `:fetchLicenses` with `X-Aicode-Account-Track: business` or workforce auth).
-/// Observed identically in both 1.6.4 captures (`[28082]`, `[28259]`, `[28260]`).
+/// Observed identically in antigravity CLI 1.6.4 discovery traffic.
 pub(crate) const ANTIGRAVITY_DISCOVERY_USER_AGENT: &str =
     "antigravity/cli/1.6.4 (aidev_client; os_type=darwin; arch=arm64; cl=1051926885; datacollection_opt_in=false; telemetry_force_disabled=true)";
 

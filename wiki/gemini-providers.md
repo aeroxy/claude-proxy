@@ -152,7 +152,10 @@ unsupported JSON-Schema keywords. So for antigravity we rename
 (strips `$schema`/`$ref`/`additionalProperties`/`format`/`exclusiveMinimum`/… ,
 flattens `anyOf`/`oneOf`/`allOf`/`type:[x,null]`, coerces `enum`→strings, and
 injects a placeholder required prop into empty object schemas for VALIDATED
-mode), `CleanJSONSchemaForGemini` otherwise. Skipping this yields
+mode), `CleanJSONSchemaForGemini` otherwise. The Gemini cleaner keeps
+`minLength`/`maxLength`/`pattern`/`minItems`/`maxItems`, and tool-parameter and
+`responseSchema` types are then uppercased (`OBJECT`, `STRING`, …). Skipping the
+cleaning yields
 `tools.0.custom.input_schema: Field required` from the Vertex Anthropic backend.
 The **gemini-cli** provider needs none of this — it accepts `parametersJsonSchema`
 raw.
@@ -385,7 +388,7 @@ What decides the answer, each measured against the real account:
 | the borrowed `gemini-cli` credential on `:retrieveUserQuotaSummary` (which returns the same picker), body `{"project"}`, either User-Agent | 403 `The caller does not have permission` |
 | the borrowed `gemini-cli` credential on `:retrieveUserQuota` | 200, but a different list: gemini-cli's own models (what `gemini-cli/` lists), not the seat's experiences |
 
-So three things have to line up. The credential is the seat holder's **antigravity** one, not the `gemini-cli` one that aicode generates with (same account, found by email and never "the only one", because another account would be refused anyway). The User-Agent is the `auth_method=gcp` one aicode already sends everywhere. The body is the licence triple from `:fetchLicenses` and nothing else, with no `x-goog-user-project`. No workforce token is involved, but the OAuth client counts as well as the licence: with everything else equal, the same account's `gemini-cli` token is refused (the `gemini-cli` rows above). The server validates the triple against the caller's licence.
+So three things have to line up. The credential is the seat holder's **antigravity** one, not the `gemini-cli` one that aicode generates with (same account, found by email and never "the only one", because another account would be refused anyway). The User-Agent is the `auth_method=gcp` one aicode sends on generation. The body is the licence triple from `:fetchLicenses` and nothing else, with no `x-goog-user-project`. No workforce token is involved, but the OAuth client counts as well as the licence: with everything else equal, the same account's `gemini-cli` token is refused (the `gemini-cli` rows above). The server validates the triple against the caller's licence.
 
 What is listed is what Antigravity's picker shows: the `agentModelSorts` groups (11 ids, "Recommended"), in Google's order, which `retrieveUserQuotaSummary` returns too. The other entries of `models` are helper roles (web search, commit messages, image generation) and legacy aliases that the client never lists. A response with no picker lists everything, sorted by id. Each entry's description is `Backend model: <vertexModelId>`, and its limits are `maxTokens` / `maxOutputTokens`.
 
