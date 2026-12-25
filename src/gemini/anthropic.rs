@@ -311,8 +311,10 @@ async fn prepare_vertex(
         }
     };
     // The model id, not the client's alias: thinking levels are clamped per model.
-    let model_id = bare_model.rsplit('/').next().unwrap_or(bare_model);
-    let gemini_body = atr::claude_to_gemini_for(req, model_id);
+    let model_id = models::parse_vertex_model(bare_model)
+        .map(|(_, _, model_id)| model_id)
+        .unwrap_or_default();
+    let gemini_body = atr::claude_to_gemini(req, &model_id);
     let gemini_bytes = serde_json::to_vec(&gemini_body).unwrap_or_default();
     Ok((gemini_bytes, access_token))
 }
@@ -480,7 +482,7 @@ async fn handle_messages(
     };
 
     let (send, slot_meta) = if matches!(provider_name, models::GEMINI_CLI | models::ANTIGRAVITY) {
-        let gemini_body = atr::claude_to_gemini_for(&req, bare_model);
+        let gemini_body = atr::claude_to_gemini(&req, bare_model);
         let gemini_bytes = serde_json::to_vec(&gemini_body).unwrap_or_default();
         let payload = if provider_name == models::ANTIGRAVITY {
             translate::gemini_to_antigravity(&gemini_bytes, bare_model, "", action)
@@ -510,7 +512,7 @@ async fn handle_messages(
             Some(c) => c,
             None => return aicode_error(&aicode::AicodeError::Disabled),
         };
-        let gemini_body = atr::claude_to_gemini_for(&req, bare_model);
+        let gemini_body = atr::claude_to_gemini(&req, bare_model);
         let gemini_bytes = serde_json::to_vec(&gemini_body).unwrap_or_default();
         match super::send_aicode_with_rotation(
             "anthropic",
@@ -684,7 +686,7 @@ async fn handle_count_tokens(
     }
 
     let (resp, slot_meta) = if matches!(provider_name, models::GEMINI_CLI | models::ANTIGRAVITY) {
-        let gemini_body = atr::claude_to_gemini(&req);
+        let gemini_body = atr::claude_to_gemini(&req, bare_model);
         let gemini_bytes = serde_json::to_vec(&gemini_body).unwrap_or_default();
         let payload = if provider_name == models::ANTIGRAVITY {
             translate::gemini_to_antigravity(&gemini_bytes, bare_model, "", "countTokens")
@@ -721,7 +723,7 @@ async fn handle_count_tokens(
             Some(c) => c,
             None => return aicode_error(&aicode::AicodeError::Disabled),
         };
-        let gemini_body = atr::claude_to_gemini(&req);
+        let gemini_body = atr::claude_to_gemini(&req, bare_model);
         let gemini_bytes = serde_json::to_vec(&gemini_body).unwrap_or_default();
         let payload = translate::gemini_to_gemini_cli(&gemini_bytes, "", "", "countTokens");
         let bytes = serde_json::to_vec(&payload).unwrap_or_default();

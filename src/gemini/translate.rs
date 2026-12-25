@@ -992,7 +992,7 @@ mod signature_tests {
             ]},
             {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "ok"}]}
         ]});
-        let body = serde_json::to_vec(&super::super::anthropic_translate::claude_to_gemini(&req)).unwrap();
+        let body = serde_json::to_vec(&super::super::anthropic_translate::claude_to_gemini(&req, "")).unwrap();
         let env = gemini_to_gemini_cli(&body, "m", "p", "generateContent");
         let parts = model_parts(&env["request"]["contents"]);
         assert_eq!(parts[0], json!({"text": "checking"}));

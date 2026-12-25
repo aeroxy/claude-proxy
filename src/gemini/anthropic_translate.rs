@@ -284,15 +284,11 @@ fn normalize_thinking_level(model: &str, raw_effort: &str) -> &'static str {
 /// empty-parts filtering, and default safety — so none of those are repeated
 /// here. We deliberately do **not** set a top-level `model`; the caller passes
 /// the bare model to the envelope builder.
-pub fn claude_to_gemini(req: &Value) -> Value {
-    let model = req.get("model").and_then(|m| m.as_str()).unwrap_or("");
-    claude_to_gemini_for(req, model)
-}
-
-/// Same as [`claude_to_gemini`], using the resolved upstream `model` (after
-/// prefix stripping and `[anthropic_model_map]`) so `thinkingLevel` clamping
-/// matches the target model rather than an alias.
-pub fn claude_to_gemini_for(req: &Value, model: &str) -> Value {
+///
+/// `model` is the resolved upstream model (after prefix stripping and
+/// `[anthropic_model_map]`), so `thinkingLevel` is clamped for the target and
+/// not for the name the client sent.
+pub fn claude_to_gemini(req: &Value, model: &str) -> Value {
     let mut out = json!({ "contents": [] });
 
     // system instruction (string or array of {type:text,text})
@@ -1137,7 +1133,7 @@ mod tests {
             })
         };
         let level = |model: &str, effort: &str| {
-            claude_to_gemini_for(&req(effort), model)["generationConfig"]["thinkingConfig"]
+            claude_to_gemini(&req(effort), model)["generationConfig"]["thinkingConfig"]
                 ["thinkingLevel"]
                 .as_str()
                 .unwrap()
