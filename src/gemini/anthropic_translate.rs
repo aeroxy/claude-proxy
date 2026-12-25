@@ -256,14 +256,6 @@ fn map_with_replaced(
     out
 }
 
-/// Translate an Anthropic Messages request body to a native-Gemini request body.
-///
-/// The result is fed straight into [`super::translate::gemini_to_gemini_cli`] /
-/// `gemini_to_antigravity`, whose `build_envelope` already runs role
-/// normalization, `fix_cli_tool_response` grouping, thought-signature injection,
-/// empty-parts filtering, and default safety — so none of those are repeated
-/// here. We deliberately do **not** set a top-level `model`; the caller passes
-/// the bare model to the envelope builder.
 /// Map an Anthropic `output_config.effort` value onto a Gemini `thinkingLevel`,
 /// clamping `xhigh`/`max` and `minimal` when the target model doesn't advertise
 /// them in CLI 1.6.4 `:fetchConfig`.
@@ -286,6 +278,14 @@ fn normalize_thinking_level(model: &str, raw_effort: &str) -> &'static str {
     }
 }
 
+/// Translate an Anthropic Messages request body to a native-Gemini request body.
+///
+/// The result is fed straight into [`super::translate::gemini_to_gemini_cli`] /
+/// `gemini_to_antigravity`, whose `build_envelope` already runs role
+/// normalization, `fix_cli_tool_response` grouping, thought-signature injection,
+/// empty-parts filtering, and default safety — so none of those are repeated
+/// here. We deliberately do **not** set a top-level `model`; the caller passes
+/// the bare model to the envelope builder.
 pub fn claude_to_gemini(req: &Value) -> Value {
     let model = req.get("model").and_then(|m| m.as_str()).unwrap_or("");
     claude_to_gemini_for(req, model)
