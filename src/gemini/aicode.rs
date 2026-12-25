@@ -897,13 +897,17 @@ pub async fn fetch_models_json(
     let seats = seat_configs(cfg);
     let len = seats.len();
     let start = cursor.current(len);
-    let mut listing = seat_listing(client, &seats[start], auth_dirs).await;
-    for attempt in 1..len {
+    // Always overwritten: there is at least one seat.
+    let mut listing = Err(anyhow::anyhow!("no aicode seat"));
+    for attempt in 0..len {
+        let idx = (start + attempt) % len;
+        listing = seat_listing(client, &seats[idx], auth_dirs).await;
         let Err(e) = &listing else { break };
-        let idx = (start + attempt - 1) % len;
-        let email = seats[idx].account_email.as_deref().unwrap_or_default();
-        warn!("models: aicode slot={idx} ({email}) unavailable: {e}");
-        listing = seat_listing(client, &seats[(start + attempt) % len], auth_dirs).await;
+        // A single seat's error is the caller's to log.
+        if len > 1 {
+            let email = seats[idx].account_email.as_deref().unwrap_or_default();
+            warn!("models: aicode slot={idx} ({email}) unavailable: {e}");
+        }
     }
     listing
 }
@@ -923,7 +927,10 @@ async fn seat_listing(
         .await
         .map_err(|e| anyhow::anyhow!("fetchConfig failed: {}", cause_chain(&e)))?;
     let status = resp.status();
-    let text = resp.text().await?;
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| anyhow::anyhow!("fetchConfig returned status {status}, body unread: {}", cause_chain(&e)))?;
     if !status.is_success() {
         anyhow::bail!("fetchConfig returned status {status}: {text}");
     }
@@ -1016,15 +1023,17 @@ mod tests {
             ..Default::default()
         };
         let cursor = creds::SeatCursor::default();
-        cursor.advance_from(cursor.ticket());
-        let err = fetch_models_json(&reqwest::Client::new(), &cfg, std::slice::from_ref(&dir), &cursor)
-            .await
-            .unwrap_err()
-            .to_string();
+        // Seat 0's credential is expired and seat 1 has none, so the error says which seat was tried last.
+        for (start, last) in [(0, "No gemini credential"), (1, "Auth refresh failed")] {
+            let err = fetch_models_json(&reqwest::Client::new(), &cfg, std::slice::from_ref(&dir), &cursor)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(last), "from seat {start}: {err}");
+            assert_eq!(cursor.current(2), start, "a listing leaves the cursor alone");
+            cursor.advance_from(cursor.ticket());
+        }
         std::fs::remove_dir_all(&dir).ok();
-        // Only seat 0 has a credential to refresh, so its error coming last means seat 1 went first.
-        assert!(err.contains("Auth refresh failed"), "{err}");
-        assert_eq!(cursor.current(2), 1, "a listing leaves the cursor alone");
     }
 
     fn write_seat(dir: &std::path::Path, email: &str) {
