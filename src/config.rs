@@ -143,10 +143,6 @@ pub struct AicodeConfig {
     /// Mandatory on the wire; optional here only because it is discoverable.
     #[serde(default)]
     pub user_tier: Option<String>,
-    /// `[aicode.models]`: where `GET /v1beta/models` fetches the catalogue
-    /// from, when that should not be the seat holder.
-    #[serde(default)]
-    pub models: Option<AicodeModelsConfig>,
     /// Ordered seat sequence (`[[aicode.accounts]]`). When non-empty, starts at
     /// slot 0, advances to the next slot on HTTP 429/401/403 or a seat failure
     /// (wrapping around), and stays there until the next one. A slot inherits none
@@ -168,27 +164,6 @@ pub struct AicodeAccountSlot {
     pub project: Option<String>,
     #[serde(default)]
     pub region: Option<String>,
-    #[serde(default)]
-    pub user_tier: Option<String>,
-}
-
-/// `[aicode.models]` - the account and licence the model listing is fetched
-/// for, independent of the seat that generation borrows. Absent, the listing
-/// follows the seat holder. The catalogue call authorizes on the caller's own
-/// licence, so `project` (and `region` / `user_tier`, which skip discovery
-/// when all three are set) must be one this account holds.
-#[derive(Debug, Deserialize, Clone, Default)]
-pub struct AicodeModelsConfig {
-    /// Whose stored credential fetches the list: that account's `gemini-cli`
-    /// one (`claude-proxy login gemini`), else its `antigravity` one.
-    pub account_email: String,
-    /// Licence project to list. Discovered when this account holds exactly one.
-    #[serde(default)]
-    pub project: Option<String>,
-    /// Licence location. Discovered from `:fetchLicenses` when unset.
-    #[serde(default)]
-    pub region: Option<String>,
-    /// `entitlement.userTier`. Discovered from `:fetchLicenses` when unset.
     #[serde(default)]
     pub user_tier: Option<String>,
 }
@@ -631,18 +606,6 @@ fn validate_aicode(cfg: &mut AicodeConfig) -> Result<(), String> {
         .map(|e| e.trim().to_string())
         .filter(|e| !e.is_empty());
     validate_licence_overrides("[aicode]", &mut cfg.region, &mut cfg.project);
-    if let Some(models) = &mut cfg.models {
-        // Trimmed like `[antigravity] account_email`, so the two selectors read alike.
-        models.account_email = models.account_email.trim().to_string();
-        if models.account_email.is_empty() {
-            warn!(
-                "[aicode.models] account_email is empty; ignoring the table and listing the seat holder's catalogue"
-            );
-            cfg.models = None;
-        } else {
-            validate_licence_overrides("[aicode.models]", &mut models.region, &mut models.project);
-        }
-    }
     let listed = cfg.accounts.len();
     let mut seen = std::collections::HashSet::new();
     let mut kept = Vec::with_capacity(listed);
@@ -1138,19 +1101,12 @@ mod tests {
         assert_eq!(ClaudeOAuthConfig::default().oauth_token, None);
     }
 
+    /// `[aicode.models]` was a table up to 1.12.0. A config that still has it loads, whatever is in it.
     #[test]
-    fn aicode_models_table_parses_and_is_validated_like_the_seat_overrides() {
-        let mut cfg: AicodeConfig = toml::from_str(
-            "project = \"seat-proj\"\n[models]\naccount_email = \" me@example.com \"\nproject = \"my/proj\"\nregion = \"us.evil\"\nuser_tier = \"gcp-ge-plus-tier\"",
-        )
-        .unwrap();
-        validate_aicode(&mut cfg).unwrap();
+    fn a_leftover_aicode_models_table_is_ignored() {
+        let cfg: AicodeConfig =
+            toml::from_str("project = \"seat-proj\"\n[models]\nproject = \"other\"").unwrap();
         assert_eq!(cfg.project.as_deref(), Some("seat-proj"));
-        let m = cfg.models.expect("a named account keeps the table");
-        assert_eq!(m.account_email, "me@example.com");
-        assert_eq!(m.project, None, "a path-shaped project is dropped");
-        assert_eq!(m.region, None, "a host-shaped region is dropped");
-        assert_eq!(m.user_tier.as_deref(), Some("gcp-ge-plus-tier"));
     }
 
     /// A padded region is kept like a padded project: both are trimmed where they are read.
@@ -1180,15 +1136,6 @@ mod tests {
         let mut cfg: AntigravityConfig = toml::from_str("account_email = \"  \"").unwrap();
         validate_antigravity(&mut cfg).unwrap();
         assert_eq!(cfg.account_email, None);
-    }
-
-    #[test]
-    fn aicode_models_table_without_an_account_is_rejected_or_dropped() {
-        assert!(toml::from_str::<AicodeConfig>("[models]\nproject = \"p\"").is_err());
-        let mut cfg: AicodeConfig = toml::from_str("[models]\naccount_email = \"  \"").unwrap();
-        validate_aicode(&mut cfg).unwrap();
-        assert!(cfg.models.is_none());
-        assert!(AicodeConfig::default().models.is_none());
     }
 
     #[test]

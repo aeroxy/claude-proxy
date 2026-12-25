@@ -234,7 +234,7 @@ models_file = "~/.config/claude-proxy/models.json"
 account_email = "you@example.com"
 ```
 
-With one credential on disk it is not needed. With several and no `account_email`, the request is refused with a 401 naming the accounts found, because the credential scan is an unsorted directory walk (`creds::select_account`, `Choice::Email`) and picking by position would spend a different account from one run to the next. A configured email that no credential has is refused the same way, never substituted. One login stored in both auth dirs counts as one account, not two, and the earlier dir's file is used. It applies to every surface that serves `antigravity/*` (`/v1beta`, `/v1/messages`, `/v1/chat/completions`) and to the antigravity half of `GET /v1beta/models`, where a refusal is logged as a warning and that half falls back like any failed fetch instead of failing the listing. To rotate across multiple `antigravity` accounts on `429`/`401`/`403` instead of pinning one, configure `[[antigravity.accounts]]` below (when non-empty, `account_email` is ignored). `gemini-cli` takes the first credential found (`Choice::First`) unless `[[gemini_cli.accounts]]` is configured below. `aicode` is separate: its seat is `[aicode] account_email` (or `[[aicode.accounts]]` for sticky rotation) and its listing `[aicode.models] account_email`.
+With one credential on disk it is not needed. With several and no `account_email`, the request is refused with a 401 naming the accounts found, because the credential scan is an unsorted directory walk (`creds::select_account`, `Choice::Email`) and picking by position would spend a different account from one run to the next. A configured email that no credential has is refused the same way, never substituted. One login stored in both auth dirs counts as one account, not two, and the earlier dir's file is used. It applies to every surface that serves `antigravity/*` (`/v1beta`, `/v1/messages`, `/v1/chat/completions`) and to the antigravity half of `GET /v1beta/models`, where a refusal is logged as a warning and that half falls back like any failed fetch instead of failing the listing. To rotate across multiple `antigravity` accounts on `429`/`401`/`403` instead of pinning one, configure `[[antigravity.accounts]]` below (when non-empty, `account_email` is ignored). `gemini-cli` takes the first credential found (`Choice::First`) unless `[[gemini_cli.accounts]]` is configured below. `aicode` is separate: its seat is `[aicode] account_email` (or `[[aicode.accounts]]` for sticky rotation) and its listing uses the first seat.
 
 ### Sticky rotation for `gemini-cli`, `antigravity`, and `aicode`
 
@@ -266,7 +266,7 @@ email = "ag-first@example.com"
 email = "ag-second@example.com"
 ```
 
-When `[[gemini_cli.accounts]]` or `[[antigravity.accounts]]` is non-empty, only the listed slots are used across `/v1beta`, `/v1/messages`, `/v1/chat/completions`, and `GET /v1beta/models`; a list where no entry is usable (empty `email`, invalid `project`) stops startup rather than falling back to automatic selection; a `project` override applies in memory only and skips `lazy_onboard` without modifying the credential file. `[[aicode.accounts]]` accepts optional `project`, `region`, and `user_tier` per entry, keeps its own independent cursor, and rotates both generation and borrowed `countTokens` requests. When non-empty it replaces the flat `[aicode]` `account_email`/`project`/`region`/`user_tier`: a slot inherits none of them, and what it omits is discovered. (When `[aicode.models]` is unset, the listing uses the first configured seat.)
+When `[[gemini_cli.accounts]]` or `[[antigravity.accounts]]` is non-empty, only the listed slots are used across `/v1beta`, `/v1/messages`, `/v1/chat/completions`, and `GET /v1beta/models`; a list where no entry is usable (empty `email`, invalid `project`) stops startup rather than falling back to automatic selection; a `project` override applies in memory only and skips `lazy_onboard` without modifying the credential file. `[[aicode.accounts]]` accepts optional `project`, `region`, and `user_tier` per entry, keeps its own independent cursor, and rotates both generation and borrowed `countTokens` requests. When non-empty it replaces the flat `[aicode]` `account_email`/`project`/`region`/`user_tier`: a slot inherits none of them, and what it omits is discovered. The listing uses the first configured seat.
 
 Client `User-Agent`s are hardcoded to match the real clients (gemini-cli embeds the
 per-request model; antigravity is a fixed literal) — there is no version knob, since the
@@ -311,7 +311,7 @@ for one, a Gemini Enterprise licence for the other. There is no separate
 
 ### Where the region comes from
 
-From the licence record, never from a credential. `:fetchLicenses` returns one record per licence the account holds, each a (project, tier, location) triple, and `[aicode] project` selects the record (two licences and no `project` is an error, not a guess). The location then lands in the hostname for generation and in the body for the listing. A credential's `project_id` plays no part: it is read only as a candidate billing handle for the `:fetchLicenses` call itself, whichever credential sends that call: the seat's `gemini-cli` one, or, with `[aicode.models]`, that account's `antigravity` one. So editing `project_id` in a credential file cannot move the region.
+From the licence record, never from a credential. `:fetchLicenses` returns one record per licence the account holds, each a (project, tier, location) triple, and `[aicode] project` selects the record (two licences and no `project` is an error, not a guess). The location then lands in the hostname for generation and in the body for the listing. A credential's `project_id` plays no part: it is read only as a candidate billing handle for the `:fetchLicenses` call itself, which the seat's `gemini-cli` credential sends. So editing `project_id` in a credential file cannot move the region.
 
 To switch region, point `[aicode] project` at the other licence's project; the location follows from its record. Overriding `region` without its project sends a mismatched triple, which the server refuses (`The selected license is not valid`), because it validates the triple as a whole. Config is read at startup and the discovery result is cached per process, so a change takes a restart.
 
@@ -369,7 +369,7 @@ never reaches the wire and no licence is spent.
 
 ### The listing is the seat's `:fetchConfig` catalogue
 
-`GET /v1beta/models` fetches the experience list live, with the call antigravity CLI 1.6.4 makes: `GET :fetchConfig?entitlement.userTier=<tier>` on the licence's regional `businessaicode` host, with `x-goog-user-project` set to the licence project and the `auth_method=gcp` User-Agent. It sends with the same credential and licence generation uses, so a setup that can generate can list.
+`GET /v1beta/models` fetches the experience list live, with the call antigravity CLI 1.6.4 makes: `GET :fetchConfig?entitlement.userTier=<tier>` on the licence's regional `businessaicode` host, with `x-goog-user-project` set to the licence project and the `auth_method=gcp` User-Agent. It sends with the first seat's credential and licence, so a setup that can generate can list. The `[aicode.models]` table, which pointed the listing elsewhere up to 1.12.0, is ignored.
 
 Every entry of `availableExperiences` is listed, in Google's order: `name` is the model id, `model.displayName` / `inputTokenLimit` / `outputTokenLimit` carry over, and the description is `Backend model: <model.modelId>`. The CLI's agent picker (`agySurfaceConfig.agentExperiences`) shows one fewer: it leaves out the flash-lite the CLI uses for web search and commit messages, which generates like the rest.
 
@@ -393,19 +393,7 @@ account_email = "<seat-holder>"     # which stored gemini cred; the only field n
 
 `account_email` is needed only when credentials for more than one account are on disk; with several and none named, the request is refused rather than guessed. One login stored in both auth dirs counts as one account, and the earlier dir's file is borrowed (`creds::distinct_accounts`, shared with the antigravity selector).
 
-The `GET /v1beta/models` listing is fetched live (see above) with the seat holder's `gemini-cli` credential, the one `account_email` selects. `[settings] models_file` with an `"aicode"` key is only the fallback for when that fetch fails, exactly like the other providers. `[aicode]` also makes the provider "available" for the listing, since it has no credential of its own to discover.
-
-#### `[aicode.models]`: list from a different account or licence
-
-```toml
-[aicode.models]
-account_email = "<whoever>"   # required: whose credential fetches the list
-# project     = "…"           # which of that account's licences; discovered when it holds exactly one
-# region      = "us"          # with project and user_tier all set, :fetchLicenses is skipped
-# user_tier   = "gcp-ge-plus-tier"
-```
-
-It can be pointed at any account that holds a licence, which need not be the seat generation borrows. With the table set, the seat holder is never consulted. The named account's `gemini-cli` credential sends the call; an account with only an `antigravity` login uses that one, which `:fetchConfig` also accepts. The licence triple is resolved for *that* account, and that one refreshed token serves both discovery and the catalogue call. The licence cache is keyed by account and configured project: a different selection never reuses the seat's licence, even on the same account, while an identical one shares the entry, which holds the same licence either way. The listing then shows that account's catalogue, which can differ from the seat's if their tiers differ; routing is by prefix, so generation is unaffected.
+The `GET /v1beta/models` listing is fetched live (see above) with the `gemini-cli` credential that `account_email` selects, or that of the first `[[aicode.accounts]]` seat. `[settings] models_file` with an `"aicode"` key is only the fallback for when that fetch fails, exactly like the other providers. `[aicode]` also makes the provider "available" for the listing, since it has no credential of its own to discover.
 
 No `[aicode]` → the provider is off and `aicode/*` 404s; nothing else changes.
 Errors distinguish what the upstream's own 403 never does — it returns the same

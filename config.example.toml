@@ -208,17 +208,10 @@ account_email = "you@example.com"
 # the same 403 text as a wrong region or a wrong account.
 # user_tier = "gcp-ge-plus-tier"
 
-# The GET /v1beta/models listing uses the seat holder's credential and licence.
-# Uncomment to list from a different account or licence instead (its `gemini-cli`
-# login, or its `antigravity` one): the seat holder is then never consulted, and
-# `project` / `region` / `user_tier` are that account's, not the seat's.
-# [aicode.models]
-# account_email = "me@example.com"
-# project = "my-gemini-enterprise-project"
-#
-# The listing is fetched live; `[settings] models_file` under an "aicode" key is only
-# the fallback when that fetch fails. Cosmetic either way: routing is prefix-based,
-# so an unlisted experience still works when named.
+# The GET /v1beta/models listing is fetched live with the first seat's credential
+# and licence. `[settings] models_file` under an "aicode" key is only the fallback
+# when that fetch fails. Cosmetic either way: routing is prefix-based, so an
+# unlisted experience still works when named.
 
 # Content compression settings per downstream provider.
 # Provider name matches:

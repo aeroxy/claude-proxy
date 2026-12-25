@@ -50,7 +50,7 @@ use serde::Deserialize;
 use tracing::{debug, info, warn};
 
 use super::creds::{self, Account};
-use super::models::{ANTIGRAVITY, GEMINI_CLI};
+use super::models::GEMINI_CLI;
 use super::provider::ANTIGRAVITY_DISCOVERY_USER_AGENT;
 use super::translate::AicodeIds;
 use crate::config::AicodeConfig;
@@ -91,8 +91,8 @@ const DEFAULT_LOCATION: &str = "global";
 
 lazy_static! {
     /// Discovered licences, keyed by account email and the configured project
-    /// that selected them. The project is in the key because `[aicode]` and
-    /// `[aicode.models]` can name the same account with different projects,
+    /// that selected them. The project is in the key because two
+    /// `[[aicode.accounts]]` slots can name one account with different projects,
     /// and each must get its own licence's location and tier. Per-process
     /// only — one GET per account and project per proxy start. Deliberately
     /// not persisted: writing it to disk would reopen the "which file owns
@@ -102,14 +102,7 @@ lazy_static! {
         tokio::sync::Mutex::new(HashMap::new());
 
     /// Serializes discovery so concurrent first requests don't each fetch.
-    /// One lock per table (`Table::discovery_lock`), not one for both: a
-    /// failed lookup isn't cached, so a listing account that holds no licence
-    /// looks up again on every listing, and with one lock generation's first
-    /// request would wait behind each attempt. Within a table there is one
-    /// lookup to contend. When both tables name the same account and project,
-    /// they can each fetch once, and both store the same licence.
-    static ref SEAT_DISCOVERY: tokio::sync::Mutex<()> = tokio::sync::Mutex::new(());
-    static ref LISTING_DISCOVERY: tokio::sync::Mutex<()> = tokio::sync::Mutex::new(());
+    static ref DISCOVERY: tokio::sync::Mutex<()> = tokio::sync::Mutex::new(());
 
     /// Cached `:fetchConfig` metadata keyed by `(email_lower, project, location, tier)`.
     /// Permanent refusals (`403`/`404`) cache an empty map so we don't retry a
@@ -441,40 +434,12 @@ pub async fn fetch_licences(
     Ok(parsed.licenses)
 }
 
-/// Which config table a licence lookup answers to, so its errors name the keys
-/// to set there: a hint pointing at `[aicode]` while fixing the listing would
-/// change the licence generation spends.
-#[derive(Debug, Clone, Copy)]
-enum Table {
-    /// `[aicode]`: the seat generation spends.
-    Seat,
-    /// `[aicode.models]`: the account the listing is fetched for.
-    Listing,
-}
-
-impl Table {
-    fn name(self) -> &'static str {
-        match self {
-            Table::Seat => "[aicode]",
-            Table::Listing => "[aicode.models]",
-        }
-    }
-
-    fn discovery_lock(self) -> &'static tokio::sync::Mutex<()> {
-        match self {
-            Table::Seat => &SEAT_DISCOVERY,
-            Table::Listing => &LISTING_DISCOVERY,
-        }
-    }
-}
-
 /// Choose among the licences an account holds. One is unambiguous; several need
 /// `project` to say which, because spending the wrong one is a billing
 /// decision, not a routing detail.
 fn select_licence(
     licences: Vec<Licence>,
     want_project: Option<&str>,
-    table: Table,
 ) -> Result<Licence, String> {
     if let Some(want) = want_project {
         return licences
@@ -493,10 +458,9 @@ fn select_licence(
     let mut names: Vec<String> = vec![first.project.clone()];
     names.extend(rest.into_iter().map(|l| l.project));
     Err(format!(
-        "account holds {} licences ({}); set `{} project` to pick one",
+        "account holds {} licences ({}); set `[aicode] project` to pick one",
         names.len(),
-        names.join(", "),
-        table.name()
+        names.join(", ")
     ))
 }
 
@@ -514,7 +478,6 @@ pub fn seat_configs(cfg: &AicodeConfig) -> Vec<AicodeConfig> {
             project: slot.project.clone(),
             region: slot.region.clone(),
             user_tier: slot.user_tier.clone(),
-            models: None,
             accounts: Vec::new(),
             max_requests_per_slot: 0,
         })
@@ -532,7 +495,7 @@ pub async fn resolve(
 ) -> Result<(Target, String), AicodeError> {
     let account = resolve_account(cfg, auth_dirs).await?;
     let token = fresh_token(&account).await?;
-    let target = resolve_target(client, cfg, &account, Some(&token), Table::Seat).await?;
+    let target = resolve_target(client, cfg, &account, &token).await?;
     Ok((target, token))
 }
 
@@ -544,18 +507,14 @@ async fn fresh_token(account: &Account) -> Result<String, AicodeError> {
     })
 }
 
-/// The licence triple for `account`. `token` is the caller's if it already
-/// holds one; without it, `account`'s credential is refreshed only when
-/// `:fetchLicenses` has to run, the one call here that sends with it. `table`
-/// is where `cfg` came from, for the errors.
+/// The licence triple for `account`; `token` is sent only if `:fetchLicenses`
+/// has to run.
 async fn resolve_target(
     client: &reqwest::Client,
     cfg: &AicodeConfig,
     account: &Account,
-    token: Option<&str>,
-    table: Table,
+    token: &str,
 ) -> Result<Target, AicodeError> {
-    let t = table.name();
     // Config alone can fully specify the target — skip discovery entirely then,
     // which is also the escape hatch if our client can't call :fetchLicenses.
     let cfg_project = configured(&cfg.project);
@@ -565,11 +524,7 @@ async fn resolve_target(
     let licence = if cfg_project.is_some() && cfg_region.is_some() && cfg_tier.is_some() {
         None
     } else {
-        let token = match token {
-            Some(t) => t.to_string(),
-            None => fresh_token(account).await?,
-        };
-        Some(discover_licence(client, cfg, account, &token, cfg_project, table).await?)
+        Some(discover_licence(client, cfg, account, token, cfg_project).await?)
     };
 
     let project = cfg_project
@@ -577,9 +532,9 @@ async fn resolve_target(
         .or_else(|| licence.as_ref().map(|l| l.project.clone()))
         .filter(|p| !p.is_empty())
         .ok_or_else(|| {
-            AicodeError::Licence(format!(
-                "no licence project: discovery returned none and `{t} project` is unset"
-            ))
+            AicodeError::Licence(
+                "no licence project: discovery returned none and `[aicode] project` is unset".to_string(),
+            )
         })?;
 
     // Same check as the location's, one call site later, and for the same
@@ -588,7 +543,7 @@ async fn resolve_target(
     if !valid_project(&project) {
         return Err(AicodeError::Licence(format!(
             "licence project {project:?} contains characters that cannot appear in a URL path \
-             or a header value; set `{t} project` to override"
+             or a header value; set `[aicode] project` to override"
         )));
     }
 
@@ -602,7 +557,7 @@ async fn resolve_target(
     // the call site that matters, since nobody typed it.
     if !valid_location(&location) {
         return Err(AicodeError::Licence(format!(
-            "licence location {location:?} is not hostname-safe; set `{t} region` to override"
+            "licence location {location:?} is not hostname-safe; set `[aicode] region` to override"
         )));
     }
 
@@ -611,10 +566,11 @@ async fn resolve_target(
         .or_else(|| licence.as_ref().map(|l| l.user_tier.clone()))
         .filter(|t| !t.is_empty())
         .ok_or_else(|| {
-            AicodeError::Licence(format!(
-                "no `entitlement.userTier`: discovery returned none and `{t} user_tier` is \
+            AicodeError::Licence(
+                "no `entitlement.userTier`: discovery returned none and `[aicode] user_tier` is \
                  unset. It is mandatory upstream, so the request is not sent without it."
-            ))
+                    .to_string(),
+            )
         })?;
 
     Ok(Target {
@@ -632,7 +588,6 @@ async fn discover_licence(
     account: &Account,
     token: &str,
     cfg_project: Option<&str>,
-    table: Table,
 ) -> Result<Licence, AicodeError> {
     // Folded like every account match here, so one account is one entry.
     let key = (account.email.to_ascii_lowercase(), cfg_project.map(str::to_string));
@@ -640,7 +595,7 @@ async fn discover_licence(
         return Ok(hit.clone());
     }
 
-    let _guard = table.discovery_lock().lock().await;
+    let _guard = DISCOVERY.lock().await;
     // Another task may have discovered while we waited for the lock.
     if let Some(hit) = LICENCE_CACHE.lock().await.get(&key) {
         return Ok(hit.clone());
@@ -651,23 +606,20 @@ async fn discover_licence(
         .await
         .map_err(|e| {
             AicodeError::Licence(format!(
-                "could not discover the licence for {}: {e}. Set `{} project`, `region` and \
-                 `user_tier` in config to skip discovery.",
-                account.email,
-                table.name()
+                "could not discover the licence for {}: {e}. Set `[aicode] project`, `region` \
+                 and `user_tier` in config to skip discovery.",
+                account.email
             ))
         })?;
 
-    let licence = select_licence(licences, cfg_project, table).map_err(|msg| {
+    let licence = select_licence(licences, cfg_project).map_err(|msg| {
         AicodeError::Licence(format!(
             "{msg} (account {}). {}",
             account.email,
-            match table {
-                Table::Listing => "Check that this account holds a Gemini Enterprise licence.",
-                Table::Seat if cfg.account_email.is_none() => {
-                    "If the seat is on a different account, set `[aicode] account_email`."
-                }
-                Table::Seat => "Check that this account holds the seat.",
+            if cfg.account_email.is_none() {
+                "If the seat is on a different account, set `[aicode] account_email`."
+            } else {
+                "Check that this account holds the seat."
             }
         ))
     })?;
@@ -925,70 +877,6 @@ pub async fn send_request(
         .await
 }
 
-/// The credential of the account `[aicode.models]` names.
-///
-/// `:fetchConfig` answers either kind. `gemini-cli` comes first as the one
-/// generation uses; `antigravity` keeps a table set up with only that login
-/// working. Selected by email and never "the only one", because the licence is
-/// validated against the caller.
-fn listing_account_for(accounts: Vec<Account>, email: &str) -> Option<Account> {
-    let mut named: Vec<Account> = accounts
-        .into_iter()
-        .filter(|a| a.email.eq_ignore_ascii_case(email))
-        .collect();
-    let pick = [GEMINI_CLI, ANTIGRAVITY]
-        .iter()
-        .find_map(|kind| named.iter().position(|a| a.provider == *kind))?;
-    Some(named.swap_remove(pick))
-}
-
-/// The licence triple the catalogue is fetched for, and the token it is fetched with.
-///
-/// Without `[aicode.models]` this is what generation resolves for the first
-/// seat. With it, the account and licence it names, and the seat holder is never
-/// consulted.
-async fn listing_source(
-    client: &reqwest::Client,
-    cfg: &AicodeConfig,
-    auth_dirs: &[PathBuf],
-) -> anyhow::Result<(Target, String)> {
-    let Some(m) = &cfg.models else {
-        return resolve(client, &seat_configs(cfg)[0], auth_dirs)
-            .await
-            .map_err(|e| anyhow::anyhow!("{e}"));
-    };
-
-    let email = m.account_email.trim();
-    let dirs = auth_dirs.to_vec();
-    let accounts = tokio::task::spawn_blocking(move || creds::discover_accounts(&dirs))
-        .await
-        .unwrap_or_default();
-    let account = listing_account_for(accounts, email).ok_or_else(|| {
-        anyhow::anyhow!(
-            "no credential for `[aicode.models] account_email = \"{email}\"`: run \
-             `claude-proxy login gemini` with that account"
-        )
-    })?;
-    // `resolve_target` reads only the licence overrides, which are this table's.
-    let pick = AicodeConfig {
-        account_email: Some(email.to_string()),
-        project: m.project.clone(),
-        region: m.region.clone(),
-        user_tier: m.user_tier.clone(),
-        models: None,
-        accounts: Vec::new(),
-        max_requests_per_slot: 0,
-    };
-    // Discovery and the catalogue send with this one credential, so one refresh
-    // serves both: a token discovery refreshed and then dropped would be
-    // refreshed again if its write-back had failed.
-    let token = creds::ensure_fresh(&account).await?;
-    let target = resolve_target(client, &pick, &account, Some(&token), Table::Listing)
-        .await
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-    Ok((target, token))
-}
-
 /// The seat's experience catalogue as a `{"models":[...]}` Gemini listing, for `GET /v1beta/models`.
 ///
 /// Fetched with the call antigravity CLI 1.6.4 makes, `:fetchConfig` on the
@@ -1002,7 +890,9 @@ pub async fn fetch_models_json(
     cfg: &AicodeConfig,
     auth_dirs: &[PathBuf],
 ) -> anyhow::Result<serde_json::Value> {
-    let (target, token) = listing_source(client, cfg, auth_dirs).await?;
+    let (target, token) = resolve(client, &seat_configs(cfg)[0], auth_dirs)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
 
     let resp = fetch_config_request(client, &fetch_config_url(&target), &target, &token)
         .send()
@@ -1047,32 +937,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_listing_account_prefers_its_gemini_credential() {
-        let accounts = vec![
-            account(ANTIGRAVITY, "me@example.com"),
-            account(GEMINI_CLI, "other@example.com"),
-            account(GEMINI_CLI, "Me@Example.com"),
-        ];
-        let hit = listing_account_for(accounts, "me@example.com").unwrap();
-        assert_eq!((hit.provider.as_str(), hit.email.as_str()), (GEMINI_CLI, "Me@Example.com"));
-    }
-
-    /// A table set up before the listing could use `gemini-cli` keeps working,
-    /// and another account's credential never stands in.
-    #[test]
-    fn the_listing_account_falls_back_to_antigravity_and_never_to_another_email() {
-        let accounts = || {
-            vec![
-                account(GEMINI_CLI, "other@example.com"),
-                account(ANTIGRAVITY, "me@example.com"),
-            ]
-        };
-        let hit = listing_account_for(accounts(), "me@example.com").unwrap();
-        assert_eq!(hit.provider, ANTIGRAVITY);
-        assert!(listing_account_for(accounts(), "nobody@example.com").is_none());
-    }
-
     /// An expired gemini-cli credential with no refresh token, for the seat
     /// holder. `ensure_fresh` refuses it before sending anything, so whether a
     /// path tried to refresh shows in its error alone, with no network.
@@ -1113,18 +977,6 @@ mod tests {
         assert!(err.contains("Auth refresh failed"), "{err}");
     }
 
-    fn models_table(email: &str) -> AicodeConfig {
-        AicodeConfig {
-            models: Some(crate::config::AicodeModelsConfig {
-                account_email: email.to_string(),
-                project: Some("example-ge-prod".to_string()),
-                region: Some("us".to_string()),
-                user_tier: Some("gcp-ge-plus-tier".to_string()),
-            }),
-            ..Default::default()
-        }
-    }
-
     fn write_seat(dir: &std::path::Path, email: &str) {
         std::fs::write(
             dir.join("gemini-seat.json"),
@@ -1157,81 +1009,6 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("aicode-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
-    }
-
-    /// The listing can name an account that is not the seat: with no `gemini-cli` credential on disk at all, the seat holder cannot even be resolved, so the miss being the named account's proves it was never asked.
-    #[tokio::test]
-    async fn a_models_table_never_consults_the_seat_holder() {
-        let dir = scratch_dir("models-no-seat");
-        let err = fetch_models_json(
-            &reqwest::Client::new(),
-            &models_table("me@example.com"),
-            std::slice::from_ref(&dir),
-        )
-        .await
-        .unwrap_err();
-        std::fs::remove_dir_all(&dir).ok();
-        assert!(
-            err.to_string()
-                .contains("no credential for `[aicode.models] account_email = \"me@example.com\"`"),
-            "{err}"
-        );
-    }
-
-    /// The named account's own credential is the one that sends, picked by email among others, and a fully named licence needs no discovery. Expired with no refresh token, it fails before any request, naming its file.
-    #[tokio::test]
-    async fn a_models_table_sends_with_its_own_credential() {
-        let dir = scratch_dir("models-own");
-        for (file, email) in [
-            ("antigravity-me.json", "me@example.com"),
-            ("antigravity-other.json", "other@example.com"),
-        ] {
-            std::fs::write(
-                dir.join(file),
-                format!(r#"{{"type":"antigravity","email":"{email}","access_token":"stale"}}"#),
-            )
-            .unwrap();
-        }
-        let err = fetch_models_json(
-            &reqwest::Client::new(),
-            &models_table("me@example.com"),
-            std::slice::from_ref(&dir),
-        )
-        .await
-        .unwrap_err()
-        .to_string();
-        std::fs::remove_dir_all(&dir).ok();
-        assert!(err.contains("antigravity-me.json"), "{err}");
-    }
-
-    /// With part of its licence left to discover, an `[aicode.models]` listing discovers it for its own account and answers to its own table. The credential is fresh, so nothing refreshes, and the client reaches nothing, so discovery fails with no network.
-    #[tokio::test]
-    async fn a_models_table_discovers_under_its_own_table() {
-        let dir = scratch_dir("models-discover");
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis();
-        std::fs::write(
-            dir.join("antigravity-lister.json"),
-            format!(
-                r#"{{"type":"antigravity","email":"lister@example.com","access_token":"fresh","timestamp":{now_ms},"expires_in":3600}}"#
-            ),
-        )
-        .unwrap();
-        let mut cfg = models_table("lister@example.com");
-        cfg.models.as_mut().unwrap().user_tier = None;
-        let offline = reqwest::Client::builder()
-            .proxy(reqwest::Proxy::all("http://127.0.0.1:9").unwrap())
-            .build()
-            .unwrap();
-        let err = fetch_models_json(&offline, &cfg, std::slice::from_ref(&dir))
-            .await
-            .unwrap_err()
-            .to_string();
-        std::fs::remove_dir_all(&dir).ok();
-        assert!(err.contains("could not discover the licence for lister@example.com"), "{err}");
-        assert!(err.contains("`[aicode.models] project`"), "{err}");
     }
 
     /// The two hosts are different deployments, not aliases — the global host
@@ -1388,7 +1165,7 @@ mod tests {
 
     #[test]
     fn one_licence_needs_no_config() {
-        let got = select_licence(vec![licence("p", "us")], None, Table::Seat).unwrap();
+        let got = select_licence(vec![licence("p", "us")], None).unwrap();
         assert_eq!(got.project, "p");
         assert_eq!(got.location, "us");
     }
@@ -1397,56 +1174,30 @@ mod tests {
     /// the same as the 403 a wrong region gives.
     #[test]
     fn no_licence_is_an_error_naming_the_problem() {
-        let err = select_licence(vec![], None, Table::Seat).unwrap_err();
+        let err = select_licence(vec![], None).unwrap_err();
         assert!(err.contains("no Gemini Enterprise licence"), "{err}");
     }
 
     #[test]
     fn several_licences_need_config_project() {
-        let err = select_licence(vec![licence("a", "us"), licence("b", "global")], None, Table::Seat)
+        let err = select_licence(vec![licence("a", "us"), licence("b", "global")], None)
             .unwrap_err();
         assert!(err.contains('a') && err.contains('b'), "{err}");
-        let got = select_licence(vec![licence("a", "us"), licence("b", "global")], Some("b"), Table::Seat)
+        let got = select_licence(vec![licence("a", "us"), licence("b", "global")], Some("b"))
             .unwrap();
         assert_eq!(got.location, "global");
     }
 
-    /// Following the listing's hint must not change the seat: it names the listing's own table.
-    #[test]
-    fn the_listing_is_told_to_set_its_own_table() {
-        let two = || vec![licence("a", "us"), licence("b", "global")];
-        let err = select_licence(two(), None, Table::Listing).unwrap_err();
-        assert!(err.contains("`[aicode.models] project`"), "{err}");
-        let err = select_licence(two(), None, Table::Seat).unwrap_err();
-        assert!(err.contains("`[aicode] project`"), "{err}");
-    }
-
     #[test]
     fn config_project_with_no_matching_licence_is_an_error() {
-        let err = select_licence(vec![licence("a", "us")], Some("zzz"), Table::Seat).unwrap_err();
+        let err = select_licence(vec![licence("a", "us")], Some("zzz")).unwrap_err();
         assert!(err.contains("zzz"), "{err}");
     }
 
-    /// `[aicode]` and `[aicode.models]` can name one account with two projects. A licence cached for one must not answer for the other, or the listing would pair its own project with the seat's location and tier.
-    #[tokio::test]
-    async fn a_listing_lookup_never_holds_up_the_seats() {
-        // The listing account's lookup is in flight, or stuck.
-        let _listing = Table::Listing.discovery_lock().lock().await;
-        let offline = reqwest::Client::builder()
-            .proxy(reqwest::Proxy::all("http://127.0.0.1:9").unwrap())
-            .build()
-            .unwrap();
-        let seat = account(GEMINI_CLI, "unqueued-seat@example.com");
-        let cfg = AicodeConfig::default();
-        let seat_lookup = discover_licence(&offline, &cfg, &seat, "t", None, Table::Seat);
-        // It fails at the unreachable fetch, but it gets to run.
-        let done = tokio::time::timeout(std::time::Duration::from_secs(10), seat_lookup).await;
-        assert!(matches!(done, Ok(Err(AicodeError::Licence(_)))), "{done:?}");
-    }
-
+    /// Two seats can name one account with two projects. A licence cached for one must not answer for the other, or it would pair its own project with the other's location and tier.
     #[tokio::test]
     async fn the_licence_cache_never_answers_for_another_project() {
-        let lower = account(ANTIGRAVITY, "cache-key@example.com");
+        let lower = account(GEMINI_CLI, "cache-key@example.com");
         LICENCE_CACHE.lock().await.insert(
             (lower.email.clone(), Some("seat-proj".to_string())),
             licence("seat-proj", "us"),
@@ -1457,19 +1208,19 @@ mod tests {
             .build()
             .unwrap();
         let cfg = AicodeConfig::default();
-        let hit = discover_licence(&offline, &cfg, &lower, "t", Some("seat-proj"), Table::Seat)
+        let hit = discover_licence(&offline, &cfg, &lower, "t", Some("seat-proj"))
             .await
             .unwrap();
         assert_eq!(hit.location, "us");
         // The same account spelled in another case is the same entry.
-        let shouty = account(ANTIGRAVITY, "Cache-Key@Example.com");
-        let hit = discover_licence(&offline, &cfg, &shouty, "t", Some("seat-proj"), Table::Seat)
+        let shouty = account(GEMINI_CLI, "Cache-Key@Example.com");
+        let hit = discover_licence(&offline, &cfg, &shouty, "t", Some("seat-proj"))
             .await
             .unwrap();
         assert_eq!(hit.project, "seat-proj");
-        let miss = discover_licence(&offline, &cfg, &lower, "t", Some("other-proj"), Table::Listing).await;
+        let miss = discover_licence(&offline, &cfg, &lower, "t", Some("other-proj")).await;
         assert!(
-            matches!(&miss, Err(AicodeError::Licence(m)) if m.contains("could not discover") && m.contains("`[aicode.models] project`")),
+            matches!(&miss, Err(AicodeError::Licence(m)) if m.contains("could not discover") && m.contains("`[aicode] project`")),
             "{miss:?}"
         );
     }
