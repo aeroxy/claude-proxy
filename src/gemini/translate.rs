@@ -610,16 +610,16 @@ fn first_user_text(env: &Value) -> Option<&str> {
     let contents = env["request"].get("contents").and_then(|c| c.as_array())?;
     for content in contents {
         if content.get("role").and_then(|r| r.as_str()) == Some("user") {
-            if let Some(text) = content
+            // Not just the first part: a turn can open with an image.
+            let text = content
                 .get("parts")
                 .and_then(|p| p.as_array())
-                .and_then(|a| a.first())
-                .and_then(|p| p.get("text"))
-                .and_then(|t| t.as_str())
-            {
-                if !text.is_empty() {
-                    return Some(text);
-                }
+                .into_iter()
+                .flatten()
+                .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+                .find(|t| !t.is_empty());
+            if text.is_some() {
+                return text;
             }
         }
     }
@@ -857,6 +857,20 @@ mod aicode_tests {
         .unwrap();
         let (_, c) = gemini_to_aicode(&other, "e", "t", None, None);
         assert_ne!(a, c);
+    }
+
+    #[test]
+    fn ids_are_stable_when_the_opening_turn_starts_with_an_image() {
+        let raw = serde_json::to_vec(&json!({
+            "contents": [{"role": "user", "parts": [
+                {"inlineData": {"mimeType": "image/png", "data": "aaaa"}},
+                {"text": "describe this"}
+            ]}]
+        }))
+        .unwrap();
+        let (_, a) = gemini_to_aicode(&raw, "e", "t", None, None);
+        let (_, b) = gemini_to_aicode(&raw, "e", "t", None, None);
+        assert_eq!(a, b);
     }
 
     #[test]
