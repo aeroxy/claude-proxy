@@ -257,16 +257,14 @@ fn map_with_replaced(
 }
 
 /// Map an Anthropic `output_config.effort` value onto a Gemini `thinkingLevel`,
-/// clamping `xhigh`/`max` and `minimal` when the target model doesn't advertise
-/// them in CLI 1.6.4 `:fetchConfig`.
+/// clamping `xhigh`/`max` and `minimal` when the target model doesn't take them.
 fn normalize_thinking_level(model: &str, raw_effort: &str) -> &'static str {
     let m = model.to_ascii_lowercase();
     let supports_xhigh = m.contains("helium") || m.contains("neon") || m.contains("hydrogen");
-    let supports_minimal = m.contains("helium")
-        || m.contains("flash-lite")
-        || m.contains("3.6-flash")
-        || m.contains("3.7-flash")
-        || m.contains("3.8-flash");
+    // 3.7 and 3.8 Flash answer `minimal` with a 400 (checked live on all the
+    // providers that serve them).
+    let supports_minimal =
+        m.contains("helium") || m.contains("flash-lite") || m.contains("3.6-flash");
     match raw_effort.trim().to_ascii_lowercase().as_str() {
         "minimal" if supports_minimal => "minimal",
         "minimal" => "low",
@@ -631,9 +629,8 @@ pub fn claude_to_gemini_for(req: &Value, model: &str) -> Value {
             "adaptive" | "auto" => {
                 // v1: pass an explicit effort through as thinkingLevel, else "high".
                 // (Model-aware max-budget lookup is deferred.)
-                // Model capability sets from antigravity CLI 1.6.4 `:fetchConfig`:
                 // `helium`, `neon`, and `hydrogen` accept `xhigh`; `helium`,
-                // `flash-lite`, and `3.6/3.7/3.8-flash` accept `minimal`. Clamp
+                // `flash-lite`, and `3.6-flash` accept `minimal`. Clamp
                 // unsupported values so other models don't 400 with INVALID_ARGUMENT.
                 let level = req
                     .get("output_config")
@@ -1152,7 +1149,9 @@ mod tests {
         assert_eq!(level("gemini-4-carbon-high", "xhigh"), "high");
         assert_eq!(level("gemini-4-argon-high", "max"), "high");
         assert_eq!(level("gemini-helium-low", "minimal"), "minimal");
-        assert_eq!(level("gemini-3.8-flash-low", "minimal"), "minimal");
+        assert_eq!(level("gemini-3.6-flash-low", "minimal"), "minimal");
+        assert_eq!(level("gemini-3.7-flash-low", "minimal"), "low");
+        assert_eq!(level("gemini-3.8-flash-low", "minimal"), "low");
         assert_eq!(level("gemini-3.5-flash-lite", "minimal"), "minimal");
         assert_eq!(level("gemini-4-carbon-low", "minimal"), "low");
         assert_eq!(level("", "xhigh"), "high");
