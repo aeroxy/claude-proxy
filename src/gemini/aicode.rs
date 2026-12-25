@@ -71,9 +71,13 @@ pub(crate) const GZIP_MIN_BYTES: usize = 1024;
 const FETCH_CONFIG_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(if cfg!(test) { 1 } else { 5 });
 
-/// Bound on one seat's whole listing attempt. Token refresh and
-/// `:fetchLicenses` have no timeout of their own, and a hung one would keep the
-/// listing from the next seat and from `models_file`.
+/// Ceiling on one `:fetchLicenses` GET. It runs under `DISCOVERY`, so this is
+/// also the longest a hung one stalls other seats' first lookups.
+const FETCH_LICENCES_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Bound on one seat's whole listing attempt, token refresh and licence lookup
+/// included. Their own ceilings are longer, and the listing would wait them out
+/// before reaching the next seat or `models_file`.
 const SEAT_LISTING_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(if cfg!(test) { 2 } else { 15 });
 
@@ -385,7 +389,8 @@ pub async fn fetch_licences(
             .get(&url)
             .bearer_auth(access_token)
             .header("User-Agent", ANTIGRAVITY_DISCOVERY_USER_AGENT)
-            .header("X-Aicode-Account-Track", "business");
+            .header("X-Aicode-Account-Track", "business")
+            .timeout(FETCH_LICENCES_TIMEOUT);
         if let Some(p) = user_project {
             req = req.header("x-goog-user-project", p);
         }
@@ -1108,9 +1113,12 @@ mod tests {
         .unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy = format!("http://{}", listener.local_addr().unwrap());
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = hits.clone();
         tokio::spawn(async move {
             let mut held = Vec::new();
             while let Ok((sock, _)) = listener.accept().await {
+                seen.fetch_add(1, Ordering::SeqCst);
                 held.push(sock);
             }
         });
@@ -1135,6 +1143,7 @@ mod tests {
         // Seat 1's error: the hung seat was left behind.
         let err = done.expect("the listing gave up on the hung seat").unwrap_err().to_string();
         assert!(err.contains("Auth refresh failed"), "{err}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "seat 0 went to :fetchLicenses");
     }
 
     /// The two hosts are different deployments, not aliases — the global host

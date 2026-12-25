@@ -48,11 +48,17 @@ pub const ANTIGRAVITY_SCOPES: &[&str] = &[
 /// Refresh this many ms before the stored expiry.
 const EXPIRY_BUFFER_MS: u64 = 60_000;
 
+/// Ceiling on each request `REFRESH_CLIENT` sends. Refreshes run under
+/// `REFRESH_LOCK` and lazy onboarding under `ONBOARD_LOCK`, so this is also the
+/// longest a hung one stalls the requests waiting on either.
+const REFRESH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 lazy_static! {
     /// Dedicated client for token refresh. `no_proxy()` so a configured
     /// `upstream_proxy` (possibly us) can't create a loop, mirroring reauth.rs.
     static ref REFRESH_CLIENT: reqwest::Client = reqwest::Client::builder()
         .no_proxy()
+        .timeout(REFRESH_TIMEOUT)
         .build()
         .expect("build refresh client");
 
