@@ -818,7 +818,9 @@ async fn fetch_experience_meta_at(
             status,
             reqwest::StatusCode::FORBIDDEN | reqwest::StatusCode::NOT_FOUND
         ) {
-            CONFIG_CACHE.lock().await.insert(key, HashMap::new());
+            // Not `insert`: with no discovery lock a sibling's `200` can land
+            // first, and a refusal mustn't erase it.
+            CONFIG_CACHE.lock().await.entry(key).or_default();
         }
         return None;
     }
@@ -1673,6 +1675,44 @@ mod tests {
         let meta = fetch_experience_meta_at(&client, &url_500, &t_500, "tok", "gemini-helium-medium").await.unwrap();
         assert_eq!(meta.model_enum.as_deref(), Some("model_placeholder_m564"));
         assert_eq!(hits_500.load(Ordering::SeqCst), 2, "500 must not be cached");
+    }
+
+    #[tokio::test]
+    async fn a_late_403_does_not_erase_a_cached_fetch_config() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/fetchConfig", listener.local_addr().unwrap());
+        let (asked_tx, asked_rx) = tokio::sync::oneshot::channel();
+        let (answer_tx, answer_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = sock.read(&mut [0u8; 4096]).await;
+            asked_tx.send(()).unwrap();
+            answer_rx.await.unwrap();
+            let refusal = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = sock.write_all(refusal.as_bytes()).await;
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let t = Target {
+            email: "cfg-race@example.com".into(),
+            ..target()
+        };
+        let slow = {
+            let (client, url, t) = (client.clone(), url.clone(), t.clone());
+            tokio::spawn(async move { fetch_experience_meta_at(&client, &url, &t, "tok", "e").await })
+        };
+
+        // A sibling's `200` lands while this request is still waiting.
+        asked_rx.await.unwrap();
+        CONFIG_CACHE.lock().await.insert(
+            (t.email.clone(), t.project.clone(), t.location.clone(), t.user_tier.clone()),
+            HashMap::from([("e".to_string(), ExperienceMeta::default())]),
+        );
+        answer_tx.send(()).unwrap();
+
+        assert!(slow.await.unwrap().is_none());
+        let cached = fetch_experience_meta_at(&client, &url, &t, "tok", "e").await;
+        assert!(cached.is_some(), "the 403 erased the cached config");
     }
 
     #[test]
